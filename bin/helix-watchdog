@@ -15,6 +15,7 @@
 #
 # It is started by the Helix launcher and exits when the client exits.
 # =============================================================================
+import json
 import os
 import signal
 import subprocess
@@ -36,9 +37,26 @@ USER_STOP = "/tmp/helix.user-stop"
 EXIT_FILE = "/tmp/helix.client-exit"
 
 POLL = 3.0
-STARTUP_GRACE = 75.0      # don't judge the client while it is still loading
+STARTUP_GRACE = 150.0     # don't judge the client while it is still loading
 RESTART_GRACE = 120.0     # and give a restarted client time to settle
 MAX_RESTARTS = 2
+# Killing a running client is opt-in. On a 3.7 GB laptop with zram enabled,
+# "low memory" is the normal state, not a freeze: killing the client there is
+# what made Roblox vanish mid-game. By default the watchdog only warns.
+WARN_COOLDOWN = 180.0
+
+
+def hard_recovery_enabled():
+    """True only when the user asked Helix to stop a client for memory."""
+    if os.environ.get("HELIX_HARD_RECOVERY") == "1":
+        return True
+    cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+    try:
+        with open(os.path.join(cfg, "helix", "settings.json"),
+                  encoding="utf-8") as f:
+            return bool(int(json.load(f).get("hard_recovery", 0)))
+    except (OSError, ValueError, TypeError):
+        return False
 
 _running = True
 
@@ -226,10 +244,12 @@ def main():
         pass
     write_pidfile()
 
+    hard = hard_recovery_enabled()
     started = time.time()
     restarts = 0
     low_streak = 0
     d_streak = 0
+    last_warn = 0.0
     last_swap = swap_in_mb()
     last_seen = time.time()
     seen_client = False
@@ -310,7 +330,15 @@ def main():
             # the desktop starts swapping itself to a standstill. This is the
             # behaviour described in vinegarhq/sober#2544 (3.7 GB client on a
             # 3.8 GB machine).
-            if rss >= 3000 and avail < 350:
+            if rss >= 3000 and avail < 350 and not hard:
+                if now - last_warn > WARN_COOLDOWN:
+                    last_warn = now
+                    _notify(
+                        "Helix",
+                        "Roblox is using most of this PC's memory. Close "
+                        "other apps if it starts to stutter.",
+                    )
+            elif rss >= 3000 and avail < 350:
                 if restarts >= MAX_RESTARTS:
                     _notify(
                         "Helix",
@@ -344,31 +372,52 @@ def main():
             else:
                 d_streak = 0
 
-            # 1) Hard memory thrash: save the desktop by stopping the client.
+            # 1) Memory pressure. With zram enabled this is routine on a
+            # 3.7 GB laptop, so it must never end the session on its own:
+            # warn instead, and only act when hard recovery is enabled.
             if low_streak >= 5 and swap_rate >= 6.0:
-                _notify(
-                    "Helix",
-                    "Roblox was using too much memory, so Helix closed it "
-                    "to keep your PC responsive. Launch again when ready.",
-                )
-                kill_client()
-                break
+                if not hard:
+                    if now - last_warn > WARN_COOLDOWN:
+                        last_warn = now
+                        _notify(
+                            "Helix",
+                            "Low memory: Roblox may stutter. Close other "
+                            "apps to give it more room.",
+                        )
+                else:
+                    _notify(
+                        "Helix",
+                        "Roblox was using too much memory, so Helix closed "
+                        "it to keep your PC responsive. Launch again when "
+                        "ready.",
+                    )
+                    kill_client()
+                    break
 
-            # 1b) Sustained critical pressure with no swap movement: the
-            # desktop is about to lock up, so stop the client.
+            # 1b) Sustained critical pressure with no swap movement.
             if low_streak >= 15:
-                _notify(
-                    "Helix",
-                    "Your PC is almost out of memory, so Helix closed "
-                    "Roblox to keep the desktop usable.",
-                )
-                kill_client()
-                break
+                if not hard:
+                    if now - last_warn > WARN_COOLDOWN:
+                        last_warn = now
+                        _notify(
+                            "Helix",
+                            "Your PC is very short on memory, so Roblox "
+                            "may freeze. Close other apps if it does.",
+                        )
+                else:
+                    _notify(
+                        "Helix",
+                        "Your PC is almost out of memory, so Helix closed "
+                        "Roblox to keep the desktop usable.",
+                    )
+                    kill_client()
+                    break
 
             # 2) Client stuck in swap/IO for ~50 s while the system is under
             # pressure: restart it. Requiring pressure avoids restarting a
             # client that is simply loading assets from a slow disk.
-            if d_streak >= 25 and (low_streak >= 3 or swap_rate >= 3.0):
+            if (hard and d_streak >= 25
+                    and (low_streak >= 3 or swap_rate >= 3.0)):
                 if restarts >= MAX_RESTARTS:
                     _notify(
                         "Helix",

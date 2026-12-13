@@ -2,7 +2,7 @@
 # Build dist/helix_<version>_all.deb from this source tree.
 set -eu
 
-VERSION="${VERSION:-1.2.1}"
+VERSION="${VERSION:-1.2.2}"
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 PKG=$(mktemp -d)
 trap 'rm -rf "$PKG"' EXIT

@@ -602,9 +602,14 @@ def load_ram_limit():
 def load_ram_settings():
     """Return the slider values (soft_mb, hard_mb) regardless of the toggle."""
     d = load_settings()
-    soft = int(d.get("ram_high_mb", 2000)) or 2000
-    hard = int(d.get("ram_max_mb", 2600)) or 2600
-    return max(1500, soft), max(1500, hard)
+    soft = int(d.get("ram_high_mb", 2500)) or 2500
+    hard = int(d.get("ram_max_mb", 3100)) or 3100
+    # Never hand the client a ceiling it cannot live in: below ~2.8 GB the
+    # Roblox runtime hits the cgroup limit mid-game and gets SIGKILLed,
+    # which looks like a random freeze followed by a crash.
+    soft = max(1800, min(3000, soft))
+    hard = max(2800, min(3400, max(soft + 700, hard)))
+    return soft, hard
 
 
 def load_ram():
@@ -1586,7 +1591,7 @@ class Launcher:
             self._on_client_ready()
             wid = self._find_window()
             if wid:
-                self._attach_loading_splash(wid)
+                self._maybe_attach_loading_splash(wid)
                 self._start_fps_overlay(wid)
         # Keep the title watcher alive for the whole session. It can die
         # (e.g. an old instance won the lock race); without this a late
@@ -1823,7 +1828,11 @@ class Launcher:
     # How long the splash covers the client window.
     SPLASH_SECONDS = 10.0
     # Safety cap while waiting for a client window that never opens.
-    SPLASH_MAX_WAIT = 45.0
+    SPLASH_MAX_WAIT = 60.0
+    # Sober shows its own window seconds before RobloxPlayer does. The
+    # countdown only starts on the real game window; this is the fallback
+    # delay after which Sober's window is accepted instead.
+    SPLASH_ATTACH_GRACE = 24.0
     SPLASH_TICK_MS = 80          # ~12 fps: smooth enough, cheap on old GPUs
     SPLASH_BAR_W = 520
     SPLASH_BAR_H = 14
@@ -1985,6 +1994,7 @@ class Launcher:
         self._splash_bar = bar
         self._splash_pct = pct
         self._splash_progress = 0.02
+        self._splash_done = False
         self._splash_started = time.time()
         self._splash_attached_at = time.time() if wid else None
         self._splash_resume = 0.02
@@ -2039,6 +2049,24 @@ class Launcher:
             cr.fill()
         return False
 
+    def _maybe_attach_loading_splash(self, wid):
+        """Attach the splash countdown, preferring the real game window.
+
+        Sober opens its launcher window several seconds before RobloxPlayer.
+        Attaching to that one started the 10 s countdown far too early, so
+        the splash vanished while Roblox was still loading and then popped
+        back when RobloxPlayer appeared.
+        """
+        if getattr(self, "_splash_done", False):
+            return
+        game_wid = self._find_window(game_only=True)
+        if game_wid:
+            self._attach_loading_splash(game_wid)
+            return
+        started = getattr(self, "_splash_started", None) or time.time()
+        if time.time() - started >= self.SPLASH_ATTACH_GRACE:
+            self._attach_loading_splash(wid)
+
     def _attach_loading_splash(self, wid):
         """Start the splash countdown once the client window is up.
 
@@ -2046,6 +2074,10 @@ class Launcher:
         to the client); this starts its visible countdown and re-pins it, in
         case the window manager moved it while the client was opening.
         """
+        if getattr(self, "_splash_done", False):
+            # It already covered this launch; re-showing it later (after the
+            # countdown finished) made it flash on screen a second time.
+            return
         win = getattr(self, "_splash_win", None)
         if win is None:
             self._show_loading_splash(wid)
@@ -2087,7 +2119,7 @@ class Launcher:
         self._splash_progress = max(0.02, min(1.0, shown))
         try:
             self._splash_bar.queue_draw()
-            self._splash_pct.set_text(f"{int(max(0.0, min(1.0, eased)) * 100)}%")
+            self._splash_pct.set_text(f"{int(max(0.0, min(1.0, shown)) * 100)}%")
         except Exception:  # noqa: BLE001
             pass
         return True
@@ -2095,6 +2127,8 @@ class Launcher:
     def _hide_loading_splash(self):
         win = getattr(self, "_splash_win", None)
         self._splash_win = None
+        # Once it has finished, a late window must not bring it back.
+        self._splash_done = True
         self._splash_attached_at = None
         self._splash_wid = None
         self._splash_geo = None
@@ -2121,6 +2155,9 @@ class Launcher:
             if gdkwin is None:
                 return False
             xid = gdkwin.get_xid()
+        except Exception:  # noqa: BLE001
+            return False
+        try:
             x11 = ctypes.CDLL("libX11.so.6")
             xext = ctypes.CDLL("libXext.so.6")
             x11.XOpenDisplay.restype = ctypes.c_void_p
@@ -2647,14 +2684,14 @@ class Launcher:
             self._start_watcher()
             self._start_watchdog()
             # The splash is already on screen (shown when Launch was pressed).
-            # Start its countdown now that the client window really exists.
-            self._attach_loading_splash(wid)
+            # Start its countdown only once the real game window exists.
+            self._maybe_attach_loading_splash(wid)
             self._resize_client(
                 wid,
                 on_done=lambda: (
                     self._rename_window(wid),
                     self._on_client_ready(),
-                    self._attach_loading_splash(wid),
+                    self._maybe_attach_loading_splash(wid),
                     self._start_fps_overlay(wid),
                 ),
             )
@@ -3301,7 +3338,7 @@ class Launcher:
                 )
             else:
                 mb = chosen_soft()
-                hard = min(mb + 600, 3300)
+                hard = min(max(mb + 700, 2800), 3400)
                 ram_value.set_markup(
                     f"<small>Limit: <b>{mb / 1000:.1f} GB</b> soft / "
                     f"{hard / 1000:.1f} GB hard</small>"
@@ -3664,9 +3701,9 @@ class Launcher:
                     break
             if ram_toggle.get_active():
                 mb = chosen_soft()
-                save_ram(mb, min(mb + 600, 3300), True)
+                save_ram(mb, min(max(mb + 700, 2800), 3400), True)
             else:
-                save_ram(chosen_soft(), min(chosen_soft() + 600, 3300), False)
+                save_ram(chosen_soft(), min(max(chosen_soft() + 700, 2800), 3400), False)
             save_render_scale(int(round(scale.get_value())))
             save_opt("vsync", vsync_sw.get_active())
             save_opt("threaded_gl", gl_sw.get_active())

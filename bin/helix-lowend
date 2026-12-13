@@ -170,7 +170,20 @@ PY
 fi
 
 MEM_HIGH="${MEM_HIGH:-0}"
-MEM_MAX="${MEM_MAX:-2600M}"
+MEM_MAX="${MEM_MAX:-3100M}"
+
+# A ceiling below ~2.8 GB makes the Roblox runtime hit the cgroup limit and
+# get SIGKILLed mid-game: the client freezes and disappears with no error.
+case "$MEM_MAX" in
+  0) ;;
+  *M)
+    max_mb="${MEM_MAX%M}"
+    if (( max_mb < 2800 )); then
+      echo "WARNING: memory cap ${MEM_MAX} is too low for Roblox." >&2
+      echo "         The client can be killed mid-game; use 3000M or more." >&2
+    fi
+    ;;
+esac
 
 record_exit() {
   printf '%s\n' "$1" > "$EXIT_FILE" 2>/dev/null || true

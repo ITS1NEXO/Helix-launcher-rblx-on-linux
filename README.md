@@ -36,7 +36,8 @@ The current Helix interface includes:
 - **Roblox status indicator** to show whether Roblox is running.
 - **One-click launch control** from the main window.
 - **Optional FPS overlay** — a small click-through badge showing measured FPS.
-- **Automatic freeze recovery** so a low-memory session stays usable.
+- **Freeze recovery** - restarts the client only when it really dies, and
+  warns instead of killing a live session when memory runs low.
 - **Window naming** so the running client is labelled **Helix**.
 
 > Available controls and their behavior may depend on the current build and
@@ -61,7 +62,7 @@ Download the latest `.deb` from [Releases](../../releases), or build it
 yourself (see below), then:
 
 ```sh
-sudo apt install ./helix_1.2.1_all.deb
+sudo apt install ./helix_1.2.2_all.deb
 ```
 
 Start **Helix** from your application menu, or run `helix`.
