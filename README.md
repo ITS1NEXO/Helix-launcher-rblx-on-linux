@@ -61,10 +61,7 @@ Download the latest `.deb` from [Releases](../../releases), or build it
 yourself (see below), then:
 
 ```sh
-sudo apt install ./helix_1.2.0_all.deb
-
-# MangoHud is only a Recommends; skip it with:
-sudo apt install --no-install-recommends ./helix_1.2.0_all.deb
+sudo apt install ./helix_1.2.1_all.deb
 ```
 
 Start **Helix** from your application menu, or run `helix`.

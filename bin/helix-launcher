@@ -89,10 +89,6 @@ CREDITS = (
         "Roblox, the platform Helix connects to.",
     ),
     (
-        "MangoHud contributors",
-        "The in-game FPS overlay.",
-    ),
-    (
         "Helix Inc.",
         "Launcher, performance profiles and loading screen.",
     ),

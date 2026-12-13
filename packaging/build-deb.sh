@@ -2,7 +2,7 @@
 # Build dist/helix_<version>_all.deb from this source tree.
 set -eu
 
-VERSION="${VERSION:-1.2.0}"
+VERSION="${VERSION:-1.2.1}"
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 PKG=$(mktemp -d)
 trap 'rm -rf "$PKG"' EXIT
@@ -60,7 +60,6 @@ Priority: optional
 Architecture: all
 Maintainer: Helix contributors <helix@users.noreply.github.com>
 Depends: python3, python3-gi, gir1.2-gtk-3.0, flatpak, wmctrl, libnotify-bin
-Recommends: mangohud
 Description: lightweight Roblox launcher for low-end Linux devices
  Helix launches Roblox through Sober and adds performance profiles,
  memory controls, an FPS overlay and automatic freeze recovery.
