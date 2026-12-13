@@ -40,7 +40,7 @@ POLL = 3.0
 STARTUP_GRACE = 150.0     # don't judge the client while it is still loading
 RESTART_GRACE = 120.0     # and give a restarted client time to settle
 MAX_RESTARTS = 2
-# Killing a running client is opt-in. On a 3.7 GB laptop with zram enabled,
+# Killing a running client is opt-in. On a 3.7 GB RAM laptop with zram enabled,
 # "low memory" is the normal state, not a freeze: killing the client there is
 # what made Roblox vanish mid-game. By default the watchdog only warns.
 WARN_COOLDOWN = 180.0
@@ -373,7 +373,7 @@ def main():
                 d_streak = 0
 
             # 1) Memory pressure. With zram enabled this is routine on a
-            # 3.7 GB laptop, so it must never end the session on its own:
+            # 3.7 GB RAM laptop, so it must never end the session on its own:
             # warn instead, and only act when hard recovery is enabled.
             if low_streak >= 5 and swap_rate >= 6.0:
                 if not hard:
