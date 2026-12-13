@@ -1,0 +1,28 @@
+Helix
+Copyright (c) 2026 Helix contributors
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Helix is an independent, unofficial launcher for the Roblox client running
+through Sober on Linux.
+
+Third-party credit
+------------------
+Sober Contributors
+    The community building Sober, the Roblox client for Linux.
+
+VinegarHQ
+    The team behind Sober and Vinegar (org.vinegarhq).
+
+No Roblox client binaries or VinegarHQ/Sober source code are bundled in this
+repository. Helix only launches the installed Flatpak and edits its supported
+configuration files.
+
+Trademarks
+----------
+Roblox is a trademark of Roblox Corporation. Helix is not affiliated with,
+endorsed by, or sponsored by Roblox Corporation or VinegarHQ.
+
+Personal assets
+---------------
+The texture pack and installed plugins used by the author are personal and
+are not distributed with Helix.

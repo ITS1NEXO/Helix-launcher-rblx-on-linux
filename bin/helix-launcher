@@ -1,0 +1,3731 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Helix contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+# =============================================================================
+# roblox-launcher — minimal GTK3 launcher for Roblox (Sober) on low-end PCs
+# =============================================================================
+import ctypes
+import hashlib
+import json
+import math
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+import zipfile
+from string import Template
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gtk, GLib, Gdk, GdkPixbuf
+
+try:  # pycairo ships with GTK on most systems; degrade to a solid bar if not
+    import cairo as _cairo
+except Exception:  # noqa: BLE001
+    _cairo = None
+
+HOME = os.path.expanduser("~")
+APP_DIR = os.path.dirname(os.path.realpath(__file__))
+LAUNCH = os.path.join(APP_DIR, "helix-lowend")
+OPT = os.path.join(APP_DIR, "helix-optimize")
+WATCH = os.path.join(APP_DIR, "helix-watch-rename")
+WATCHDOG = os.path.join(APP_DIR, "helix-watchdog")
+FPS_OVERLAY = os.path.join(APP_DIR, "helix-fps-overlay")
+CFG = os.path.join(HOME, ".var/app/org.vinegarhq.Sober/config/sober/config.json")
+
+ICON_CANDIDATES = [
+    os.path.join(HOME, ".local/share/icons/hicolor/scalable/apps/helix-launcher.svg"),
+    "/usr/share/icons/hicolor/scalable/apps/helix-launcher.svg",
+    os.path.join(
+        HOME,
+        ".local/share/flatpak/exports/share/icons/hicolor/scalable/apps/"
+        "org.vinegarhq.Sober.svg",
+    ),
+]
+ICON = next((p for p in ICON_CANDIDATES if os.path.exists(p)), ICON_CANDIDATES[0])
+FALLBACK_ICON = ICON_CANDIDATES[-1]
+
+LOG = os.path.join(HOME, ".var/app/org.vinegarhq.Sober/launcher.log")
+MARKER = "/tmp/helix.launching"
+WATCHDOG_PID = "/tmp/helix.watchdog.pid"
+USER_STOP = "/tmp/helix.user-stop"
+# The title watcher writes its PID into this lock file.
+RENAME_LOCK = "/tmp/helix.rename.lock"
+
+# Sober's UI window and the actual Roblox game window use different WM_CLASS
+# names. Prefer the game window when present.
+CLIENT_WMCLASSES = (
+    "rosemary.com.roblox.RobloxPlayer",
+    "org.vinegarhq.Sober",
+)
+
+DESCRIPTION = (
+    "Helix is a lightweight Roblox launcher for low-end Linux devices, with "
+    "performance profiles, memory controls and automatic freeze recovery"
+)
+
+# Shown in the launcher's Credits dialog. "VinegarHQ" is the correct spelling
+# of the organisation behind Sober (org.vinegarhq).
+CREDITS = (
+    (
+        "Sober Contributors",
+        "The community building Sober, the Roblox client for Linux.",
+    ),
+    (
+        "VinegarHQ",
+        "The team behind Sober and Vinegar (org.vinegarhq).",
+    ),
+    (
+        "Roblox Corporation",
+        "Roblox, the platform Helix connects to.",
+    ),
+    (
+        "MangoHud contributors",
+        "The in-game FPS overlay.",
+    ),
+    (
+        "Helix Inc.",
+        "Launcher, performance profiles and loading screen.",
+    ),
+)
+
+# Sober's supported asset-overlay root. On Android the Windows
+# "PlatformContent/PC" tree is called "android", so the pack lands under
+# asset_overlay/android/textures/<material>/.
+SOBER_DATA = os.path.join(HOME, ".var/app/org.vinegarhq.Sober/data/sober")
+ROBLOX_PKG = os.path.join(
+    SOBER_DATA, "packages", "x86_64", "com.roblox.client", "base.apk"
+)
+ROBLOX_SETTINGS = os.path.join(
+    SOBER_DATA, "appData", "GlobalBasicSettings_13.xml"
+)
+OVERLAY = os.path.join(SOBER_DATA, "asset_overlay")
+DARK_SRC = os.path.join(HOME, ".local/share/helix/dark-textures")
+DARK_MANIFEST = os.path.join(HOME, ".local/share/helix/dark-textures.manifest.json")
+DARK_BACKUP = os.path.join(HOME, ".local/share/helix/dark-textures.backup")
+# Ownership marker inside the overlay itself: survives losing the manifest.
+DARK_OWNER = os.path.join(OVERLAY, ".helix-dark-textures.json")
+
+# Manual texture/skybox mods (Settings -> Mods). Sources are copied here so
+# they keep working if the user moves the original folder.
+MODS_ROOT = os.path.join(HOME, ".local/share/helix/mods")
+MODS_STATE = os.path.join(MODS_ROOT, "state.json")
+MODS_BACKUP = os.path.join(MODS_ROOT, "backup")
+MODS_SRC = {
+    "textures": os.path.join(MODS_ROOT, "textures-src"),
+    "skybox": os.path.join(MODS_ROOT, "skybox-src"),
+}
+TEXTURES_OVERLAY = os.path.join(OVERLAY, "android", "textures")
+MODS_LABELS = {"textures": "Custom texture pack", "skybox": "Custom skybox"}
+
+# Minimal dark UI with a cobalt-blue launch button and purple accents.
+APP_CSS = """
+decoration {
+    border-radius: 16px;
+    background-color: $base;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
+    margin: 0;
+}
+window.helix, dialog.helix-dialog {
+    background-color: transparent;
+}
+headerbar.helix-header {
+    background-color: $header;
+    border-bottom: 1px solid $header_border;
+    border-top-left-radius: 16px;
+    border-top-right-radius: 16px;
+    box-shadow: none;
+    min-height: 38px;
+}
+.helix-body {
+    border-bottom-left-radius: 16px;
+    border-bottom-right-radius: 16px;
+}
+.helix-overlay {
+    background-color: $base;
+    border: 1px solid $border;
+    border-radius: 12px;
+}
+headerbar.helix-header .title {
+    color: $text;
+    font-weight: 500;
+    font-size: 20px;
+}
+button.helix-gear {
+    color: $blue_light;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 8px;
+    padding: 4px;
+}
+button.helix-gear:hover {
+    background-color: $hover;
+}
+label.helix-desc {
+    color: $muted;
+}
+label.helix-status {
+    color: $muted;
+}
+label.helix-chip {
+    background-color: $secondary;
+    border-radius: 999px;
+    padding: 6px 14px;
+}
+button.helix-launch {
+    background-image: none;
+    background-color: $blue;
+    color: #ffffff;
+    border: 1px solid $blue;
+    border-radius: 20px;
+    font-weight: 600;
+    font-size: 15px;
+    padding: 12px 20px;
+}
+button.helix-launch:hover {
+    background-color: $blue_hover;
+}
+button.helix-launch:active {
+    background-color: $blue_active;
+}
+button.helix-launch:disabled {
+    background-color: $disabled_bg;
+    color: $disabled_fg;
+    border-color: $disabled_border;
+}
+spinner.helix-spinner {
+    color: $blue_light;
+}
+dialog.helix-dialog label {
+    color: $text;
+}
+dialog.helix-dialog button {
+    background-image: none;
+    background-color: $secondary;
+    color: $text;
+    border: 1px solid $border;
+    border-radius: 12px;
+    padding: 6px 14px;
+}
+dialog.helix-dialog button:hover {
+    background-color: $secondary_hover;
+}
+dialog.helix-dialog button.suggested-action {
+    background-color: $blue;
+    border-color: $blue_border;
+    color: #ffffff;
+}
+dialog.helix-dialog button.destructive-action {
+    background-color: #b3261e;
+    border-color: #d9463d;
+    color: #ffffff;
+}
+scale highlight {
+    background-color: $blue;
+}
+scale slider {
+    background-color: $blue_light;
+    border: 1px solid $blue_border;
+}
+checkbutton check:checked,
+radiobutton radio:checked {
+    background-color: $blue;
+    border-color: $blue_border;
+}
+switch {
+    min-width: 46px;
+    min-height: 24px;
+    background-color: $switch_off;
+    border: 1px solid $switch_border;
+    border-radius: 5px;
+}
+switch:checked {
+    background-color: $blue;
+    border-color: $blue_border;
+}
+switch slider {
+    min-width: 20px;
+    min-height: 18px;
+    border-radius: 3px;
+    background-color: $slider;
+}
+dialog.helix-dialog actionbar,
+dialog.helix-dialog .dialog-action-area {
+    background-color: $base;
+    border-bottom-left-radius: 16px;
+    border-bottom-right-radius: 16px;
+}
+scrollbar slider {
+    background-color: $blue;
+    border-radius: 6px;
+    min-width: 8px;
+    min-height: 24px;
+}
+scrollbar slider:hover {
+    background-color: $blue_hover;
+}
+scrollbar trough {
+    background-color: $trough;
+    border-radius: 6px;
+}
+menu {
+    background-color: $secondary;
+    border: 1px solid $border;
+    border-radius: 12px;
+    padding: 6px;
+}
+menu menuitem {
+    border-radius: 8px;
+    padding: 8px 10px;
+}
+menu menuitem:hover {
+    background-color: $hover;
+}
+menu separator {
+    background-color: $border;
+    margin: 4px 8px;
+}
+.helix-menu-header {
+    padding: 2px 4px 2px 6px;
+}
+.helix-menu-title {
+    color: $muted;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+}
+button.helix-menu-close {
+    background-image: none;
+    background-color: $secondary_hover;
+    color: $text;
+    border: none;
+    border-radius: 999px;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px;
+}
+button.helix-menu-close:hover {
+    background-color: $blue;
+    color: #ffffff;
+}
+.helix-splash {
+    background-color: #0f1115;
+}
+.helix-splash-title {
+    color: #e3e4e8;
+    font-size: 26px;
+    font-weight: 600;
+}
+.helix-splash-sub {
+    color: #a6aab4;
+    font-size: 12px;
+}
+"""
+
+# Blue is the accent colour for buttons and controls in both themes.
+BLUE_COLORS = {
+    "blue": "#1a6be0",
+    "blue_hover": "#2e7df0",
+    "blue_active": "#0f55c0",
+    "blue_border": "#1a6be0",
+    "blue_light": "#8fb4ff",
+}
+
+
+def _theme_colors():
+    """UI colours follow the system theme.
+
+    Dark mode uses black accents, light mode grey ones; buttons and
+    controls stay blue in both.
+    """
+    dark = True
+    try:
+        s = Gtk.Settings.get_default()
+        if s is not None:
+            prefer = bool(s.get_property("gtk-application-prefer-dark-theme"))
+            theme = (s.get_property("gtk-theme-name") or "").lower()
+            dark = prefer or "dark" in theme
+    except Exception:  # noqa: BLE001
+        pass
+
+    if dark:
+        colors = {
+            "base": "#0f1115",
+            "header": "#0f1115",
+            "header_border": "#0f1115",
+            "text": "#e3e4e8",
+            "muted": "#a6aab4",
+            "hover": "#1e2228",
+            "border": "#3a3f46",
+            "secondary": "#1a1d22",
+            "secondary_hover": "#23272e",
+            "switch_off": "#373c44",
+            "switch_border": "#454b54",
+            "slider": "#e3e4e8",
+            "trough": "#1a1d22",
+            "disabled_bg": "#1b2026",
+            "disabled_fg": "#7a828c",
+            "disabled_border": "#2e343b",
+        }
+    else:
+        colors = {
+            "base": "#f7f8fa",
+            "header": "#f7f8fa",
+            "header_border": "#f7f8fa",
+            "text": "#1b1d21",
+            "muted": "#5a6069",
+            "hover": "#e9ebef",
+            "border": "#c6cad1",
+            "secondary": "#eceef2",
+            "secondary_hover": "#e1e4e9",
+            "switch_off": "#c3c8d0",
+            "switch_border": "#aeb4bd",
+            "slider": "#ffffff",
+            "trough": "#eceef2",
+            "disabled_bg": "#e4e7eb",
+            "disabled_fg": "#9aa1aa",
+            "disabled_border": "#d0d4da",
+        }
+    colors.update(BLUE_COLORS)
+    return colors
+
+
+class XHotkeyListener(threading.Thread):
+    """Global Ctrl+H that only fires while the Roblox window is focused.
+
+    Ctrl+H is grabbed only while Roblox has input focus, so every other app
+    keeps its own Ctrl+H. Uses Xlib through ctypes (no extra packages).
+    """
+
+    CTRL_MASK = 4
+    KEYPRESS = 2
+
+    def __init__(self, callback):
+        super().__init__(daemon=True)
+        self.callback = callback
+        self._running = True
+        self._focus_id = None
+        self._roblox_focused = False
+        self._grabbed = False
+
+    def stop(self):
+        self._running = False
+
+    @staticmethod
+    def _is_roblox_window(wid):
+        if not wid:
+            return False
+        try:
+            out = subprocess.run(
+                ["xprop", "-id", hex(wid), "WM_CLASS"],
+                capture_output=True, text=True, timeout=3,
+            ).stdout
+        except Exception:  # noqa: BLE001
+            return False
+        return "RobloxPlayer" in out or "org.vinegarhq.Sober" in out
+
+    def run(self):
+        try:
+            x11 = ctypes.CDLL("libX11.so.6")
+        except OSError:
+            return
+
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return
+
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        root = x11.XDefaultRootWindow(dpy)
+
+        x11.XStringToKeysym.restype = ctypes.c_ulong
+        x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+        x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+        x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        keycode = x11.XKeysymToKeycode(dpy, x11.XStringToKeysym(b"h"))
+
+        x11.XGrabKey.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_ulong,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
+        x11.XUngrabKey.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_ulong,
+        ]
+        x11.XConnectionNumber.argtypes = [ctypes.c_void_p]
+        x11.XConnectionNumber.restype = ctypes.c_int
+        x11.XPending.argtypes = [ctypes.c_void_p]
+        x11.XPending.restype = ctypes.c_int
+        x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        x11.XGetInputFocus.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        # Ignore BadAccess when another app already owns Ctrl+H.
+        err_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _ignore(_dpy, _event):
+            return 0
+
+        handler = err_type(_ignore)
+        x11.XSetErrorHandler.argtypes = [err_type]
+        x11.XSetErrorHandler(handler)
+
+        masks = [
+            self.CTRL_MASK,
+            self.CTRL_MASK | 2,   # Caps Lock
+            self.CTRL_MASK | 16,  # Num Lock
+            self.CTRL_MASK | 18,
+        ]
+        fd = x11.XConnectionNumber(dpy)
+        event = (ctypes.c_long * 24)()
+        while self._running:
+            focus = ctypes.c_ulong()
+            revert = ctypes.c_int()
+            x11.XGetInputFocus(dpy, ctypes.byref(focus), ctypes.byref(revert))
+            if focus.value != self._focus_id:
+                self._focus_id = focus.value
+                self._roblox_focused = self._is_roblox_window(focus.value)
+            if self._roblox_focused and not self._grabbed:
+                for mask in masks:
+                    x11.XGrabKey(dpy, keycode, mask, root, 1, 1, 1)
+                x11.XFlush(dpy)
+                self._grabbed = True
+            elif not self._roblox_focused and self._grabbed:
+                for mask in masks:
+                    x11.XUngrabKey(dpy, keycode, mask, root)
+                x11.XFlush(dpy)
+                self._grabbed = False
+            try:
+                select.select([fd], [], [], 0.2)
+            except Exception:  # noqa: BLE001
+                time.sleep(0.2)
+            while x11.XPending(dpy):
+                x11.XNextEvent(dpy, ctypes.byref(event))
+                if (event[0] & 0xFF) == self.KEYPRESS and self._grabbed:
+                    GLib.idle_add(self.callback)
+
+        if self._grabbed:
+            for mask in masks:
+                x11.XUngrabKey(dpy, keycode, mask, root)
+            x11.XFlush(dpy)
+        x11.XCloseDisplay(dpy)
+
+PROFILE_LABELS = {
+    "performance": "Performance — lowest detail, best FPS",
+    "balanced": "Balanced — medium detail",
+    "quality": "Quality — best visuals (slower here)",
+}
+PROFILE_NAMES = {"performance": "Performance", "balanced": "Balanced", "quality": "Quality"}
+
+
+def current_profile():
+    try:
+        raw = "".join(
+            l for l in open(CFG, encoding="utf-8")
+            if not l.lstrip().startswith("//")
+        )
+        d = json.loads(raw) if raw.strip() else {}
+        return d.get("graphics_optimization_mode", "balanced")
+    except Exception:
+        return "balanced"
+
+
+def _migrate_old_install():
+    """Carry settings and texture data over from the old Klober name.
+
+    Runs once: the old config is copied (the original is kept) and the old
+    data directory is moved so the 23 MB texture pack is not duplicated.
+    """
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+    old_cfg = os.path.join(base, "klober", "settings.json")
+    new_cfg = os.path.join(base, "helix", "settings.json")
+    try:
+        if os.path.exists(old_cfg) and not os.path.exists(new_cfg):
+            os.makedirs(os.path.dirname(new_cfg), exist_ok=True)
+            shutil.copy2(old_cfg, new_cfg)
+    except OSError:
+        pass
+
+    old_data = os.path.join(HOME, ".local/share/klober")
+    new_data = os.path.join(HOME, ".local/share/helix")
+    try:
+        if os.path.isdir(old_data) and not os.path.exists(new_data):
+            os.makedirs(os.path.dirname(new_data), exist_ok=True)
+            shutil.move(old_data, new_data)
+    except OSError:
+        pass
+
+
+def settings_path():
+    _migrate_old_install()
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+    return os.path.join(base, "helix", "settings.json")
+
+
+def load_settings():
+    try:
+        with open(settings_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_settings(**updates):
+    d = load_settings()
+    d.update({k: int(v) for k, v in updates.items()})
+    path = settings_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def load_ram_limit():
+    """True when the user enabled the RAM memory limit."""
+    return bool(int(load_settings().get("ram_limit", 0)))
+
+
+def load_ram_settings():
+    """Return the slider values (soft_mb, hard_mb) regardless of the toggle."""
+    d = load_settings()
+    soft = int(d.get("ram_high_mb", 2000)) or 2000
+    hard = int(d.get("ram_max_mb", 2600)) or 2600
+    return max(1500, soft), max(1500, hard)
+
+
+def load_ram():
+    """Return (soft_mb, hard_mb); (0, 0) means automatic / no limit.
+
+    The limit is opt-in (off by default). When enabled it defaults to
+    2.0 GB soft / 2.6 GB hard, which stops the client grabbing ~3.7 GB on a
+    ~3.8 GB machine and swapping the desktop to a standstill.
+    """
+    if not load_ram_limit():
+        return 0, 0
+    return load_ram_settings()
+
+
+def save_ram(soft_mb, hard_mb, enabled):
+    save_settings(
+        ram_limit=1 if enabled else 0,
+        ram_high_mb=int(soft_mb),
+        ram_max_mb=int(hard_mb),
+    )
+
+
+def load_render_scale():
+    """Internal render scale in percent (25-100). 100 = native pixels."""
+    try:
+        pct = int(load_settings().get("render_scale", 100))
+    except (TypeError, ValueError):
+        pct = 100
+    return max(25, min(100, pct))
+
+
+def save_render_scale(pct):
+    save_settings(render_scale=max(25, min(100, int(pct))))
+
+
+def render_kilo_pixels(scale_pct, width, height):
+    """Roblox's render target in kilo-pixels for a linear scale percentage."""
+    scale = max(25, min(100, int(scale_pct))) / 100.0
+    return max(1, int(round(width * height * scale * scale / 1000)))
+
+
+def _set_sober_fflag(name, value):
+    """Set (str) or remove (None) a FastFlag in Sober's config.
+
+    Line-based so the informational comments in config.json survive.
+    """
+    try:
+        with open(CFG, encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError:
+        return False
+    key_re = re.compile(
+        r'^(\s*)"' + re.escape(name) + r'"\s*:\s*"[^"]*"\s*,?\s*$'
+    )
+    found = False
+    out = []
+    for line in lines:
+        match = key_re.match(line)
+        if match:
+            found = True
+            if value is not None:
+                out.append(f'{match.group(1)}"{name}": "{value}",\n')
+            continue
+        out.append(line)
+    if not found and value is not None:
+        for i, line in enumerate(out):
+            match = re.match(r'^(\s*)"fflags"\s*:\s*\{\s*$', line)
+            if match:
+                indent = match.group(1) + "    "
+                out.insert(i + 1, f'{indent}"{name}": "{value}",\n')
+                found = True
+                break
+            empty = re.match(r'^(\s*)"fflags"\s*:\s*\{\s*\}\s*,?\s*$', line)
+            if empty:
+                indent = empty.group(1) + "    "
+                out[i] = (
+                    f'{empty.group(1)}"fflags": {{\n'
+                    f'{indent}"{name}": "{value}"\n'
+                    f'{empty.group(1)}}}\n'
+                )
+                found = True
+                break
+    if not found:
+        return False
+    text = "".join(out)
+
+    def _valid(t):
+        stripped = "\n".join(
+            ln for ln in t.splitlines() if not ln.lstrip().startswith("//")
+        )
+        try:
+            json.loads(stripped)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    if not _valid(text):
+        # Removing the last fflags entry can leave a dangling comma.
+        text = re.sub(r",(\s*\})", r"\1", text, count=1)
+        if not _valid(text):
+            return False
+    try:
+        tmp = CFG + ".helix.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, CFG)
+    except OSError:
+        return False
+    return True
+
+
+def write_render_scale(width, height):
+    """Push the saved Resolution scale into Sober's FastFlags."""
+    pct = load_render_scale()
+    if pct >= 100:
+        _set_sober_fflag("DFIntDebugDynamicRenderKiloPixels", None)
+        _set_sober_fflag("FFlagRenderDynamicResolutionScale12", None)
+    else:
+        _set_sober_fflag(
+            "DFIntDebugDynamicRenderKiloPixels",
+            str(render_kilo_pixels(pct, width, height)),
+        )
+        _set_sober_fflag("FFlagRenderDynamicResolutionScale12", "true")
+
+
+def load_dark_textures():
+    """True when the Rivals dark texture pack is enabled."""
+    return bool(int(load_settings().get("dark_textures", 0)))
+
+
+def save_dark_textures(enabled):
+    save_settings(dark_textures=1 if enabled else 0)
+
+
+def load_opt(name, default=1):
+    """Load a boolean optimization switch (vsync, threaded_gl, ...)."""
+    return bool(int(load_settings().get(name, default)))
+
+
+def save_opt(name, enabled):
+    save_settings(**{name: 1 if enabled else 0})
+
+
+def load_auto_recover():
+    """True when the low-memory freeze watchdog is enabled."""
+    return bool(int(load_settings().get("auto_recover", 1)))
+
+
+def save_auto_recover(enabled):
+    save_settings(auto_recover=1 if enabled else 0)
+
+
+def _dark_source_files():
+    """Return {relative_path: absolute_source_path} for the texture pack."""
+    files = {}
+    if not os.path.isdir(DARK_SRC):
+        return files
+    for name in sorted(os.listdir(DARK_SRC)):
+        src = os.path.join(DARK_SRC, name)
+        if os.path.isdir(src):
+            for root, _dirs, names in os.walk(src):
+                for fname in names:
+                    absf = os.path.join(root, fname)
+                    files[os.path.relpath(absf, DARK_SRC)] = absf
+        elif os.path.isfile(src):
+            files[name] = src
+    return files
+
+
+def _overlay_path(rel):
+    return os.path.join(OVERLAY, "android", "textures", rel)
+
+
+def _dark_fingerprint(files):
+    h = hashlib.sha1()
+    for rel in sorted(files):
+        st = os.stat(files[rel])
+        h.update(f"{rel}:{st.st_size}:{int(st.st_mtime)}\n".encode())
+    return h.hexdigest()
+
+
+def _read_manifest():
+    for path in (DARK_MANIFEST, DARK_OWNER):
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return d
+        except Exception:  # noqa: BLE001
+            continue
+    return {}
+
+
+def _write_manifest(files, fingerprint, backups):
+    os.makedirs(os.path.dirname(DARK_MANIFEST), exist_ok=True)
+    tmp = DARK_MANIFEST + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "files": sorted(files),
+                "fingerprint": fingerprint,
+                "backups": backups,
+            },
+            f,
+            indent=2,
+        )
+        f.write("\n")
+    os.replace(tmp, DARK_MANIFEST)
+    # A second copy inside the overlay: if the manifest is lost but the
+    # overlay still has the pack, off must still be able to remove it.
+    try:
+        os.makedirs(OVERLAY, exist_ok=True)
+        tmp = DARK_OWNER + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"files": sorted(files)}, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, DARK_OWNER)
+    except OSError:
+        pass
+
+
+def enable_dark_textures():
+    """Copy the pack into Sober's asset_overlay/android/textures tree."""
+    files = _dark_source_files()
+    if not files:
+        raise RuntimeError(f"texture pack not found: {DARK_SRC}")
+
+    fingerprint = _dark_fingerprint(files)
+    manifest = _read_manifest()
+    managed = set(manifest.get("files", []))
+    backups = dict(manifest.get("backups", {}))
+
+    # Already applied and unchanged: avoid re-copying 23 MB on every launch.
+    if (
+        manifest.get("fingerprint") == fingerprint
+        and managed == set(files)
+        and all(os.path.exists(_overlay_path(rel)) for rel in files)
+    ):
+        return
+
+    # Drop files from an older pack version that is no longer part of it,
+    # restoring whatever user file they had replaced.
+    for rel in sorted(managed - set(files)):
+        dest = _overlay_path(rel)
+        try:
+            if os.path.exists(dest):
+                os.remove(dest)
+        except OSError:
+            pass
+        if rel in backups:
+            backup = os.path.join(DARK_BACKUP, rel)
+            if os.path.exists(backup):
+                try:
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    shutil.copy2(backup, dest)
+                    os.remove(backup)
+                except OSError:
+                    pass
+            del backups[rel]
+        managed.discard(rel)
+
+    for rel, src in files.items():
+        dest = _overlay_path(rel)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        # Preserve a user's own overlay file the first time we overwrite it.
+        if os.path.exists(dest) and rel not in managed:
+            backup = os.path.join(DARK_BACKUP, rel)
+            os.makedirs(os.path.dirname(backup), exist_ok=True)
+            shutil.copy2(dest, backup)
+            backups[rel] = rel
+        shutil.copy2(src, dest)
+        managed.add(rel)
+
+    _write_manifest(managed, fingerprint, backups)
+
+
+def disable_dark_textures():
+    """Restore default textures: remove the pack, restore user backups.
+
+    Works even when the manifest is missing (e.g. a crashed run or an older
+    version left files behind): overlay files whose path or file name belongs
+    to the texture pack are treated as Helix-managed and removed.
+    """
+    manifest = _read_manifest()
+    managed = set(manifest.get("files", []))
+    backups = dict(manifest.get("backups", {}))
+
+    # Backups on disk are authoritative too (restore them even if the
+    # manifest no longer mentions them).
+    if os.path.isdir(DARK_BACKUP):
+        for root, _dirs, names in os.walk(DARK_BACKUP):
+            for name in names:
+                rel = os.path.relpath(os.path.join(root, name), DARK_BACKUP)
+                backups[rel] = rel
+
+    # If the manifest was lost, recover ownership from the pack itself:
+    # matching paths (even with older content) and matching texture names.
+    source = _dark_source_files()
+    if source:
+        known = {os.path.basename(rel) for rel in source}
+        textures = os.path.join(OVERLAY, "android", "textures")
+        for rel in source:
+            if os.path.exists(_overlay_path(rel)):
+                managed.add(rel)
+        if os.path.isdir(textures):
+            for root, _dirs, names in os.walk(textures):
+                for name in names:
+                    rel = os.path.relpath(os.path.join(root, name), textures)
+                    if name in known and rel not in backups:
+                        managed.add(rel)
+
+    for rel in sorted(managed | set(backups)):
+        dest = _overlay_path(rel)
+        try:
+            if os.path.exists(dest):
+                os.remove(dest)
+        except OSError:
+            pass
+        if rel in backups:
+            backup = os.path.join(DARK_BACKUP, rel)
+            if os.path.exists(backup):
+                try:
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    shutil.copy2(backup, dest)
+                    os.remove(backup)
+                except OSError:
+                    pass
+
+    # Prune empty directories we created, but never the overlay root itself.
+    textures = os.path.join(OVERLAY, "android", "textures")
+
+    # Last line of defence: anything left at a path that exists in the
+    # Roblox APK but does not match the classic texture is a leftover dark
+    # variant, not a normal texture. Restored user backups are exempt.
+    try:
+        apk = zipfile.ZipFile(ROBLOX_PKG)
+    except (OSError, zipfile.BadZipFile):
+        apk = None
+    if apk is not None and os.path.isdir(textures):
+        try:
+            for root, _dirs, names in os.walk(textures):
+                for name in names:
+                    path = os.path.join(root, name)
+                    rel = os.path.relpath(path, textures)
+                    if rel in backups:
+                        continue
+                    try:
+                        classic = apk.read("assets/android/textures/" + rel)
+                    except KeyError:
+                        continue
+                    try:
+                        with open(path, "rb") as f:
+                            current = f.read()
+                    except OSError:
+                        continue
+                    if current != classic:
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
+        finally:
+            apk.close()
+
+    for root, _dirs, _names in os.walk(textures, topdown=False):
+        if root == textures:
+            continue
+        try:
+            os.rmdir(root)
+        except OSError:
+            pass
+    for path in (textures, os.path.join(OVERLAY, "android")):
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
+
+    for path in (DARK_MANIFEST, DARK_OWNER):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    try:
+        os.rmdir(DARK_BACKUP)
+    except OSError:
+        pass
+
+
+def sync_dark_textures():
+    """Dark textures were removed: always clear a leftover overlay."""
+    disable_dark_textures()
+
+
+def _read_mods_state():
+    try:
+        with open(MODS_STATE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _write_mods_state(state):
+    os.makedirs(os.path.dirname(MODS_STATE), exist_ok=True)
+    tmp = MODS_STATE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, MODS_STATE)
+
+
+def _prune_empty(root):
+    if not os.path.isdir(root):
+        return
+    for path, _dirs, _names in os.walk(root, topdown=False):
+        if path == root:
+            continue
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
+    try:
+        os.rmdir(root)
+    except OSError:
+        pass
+
+
+def _mod_dest_root(dest_rel):
+    return os.path.join(TEXTURES_OVERLAY, dest_rel) if dest_rel \
+        else TEXTURES_OVERLAY
+
+
+def _apply_mod_tree(kind, entry):
+    """Copy the stored mod source into the overlay, backing up originals."""
+    src = MODS_SRC[kind]
+    if not os.path.isdir(src):
+        return []
+    dest_rel = entry.get("dest", "")
+    dest_root = _mod_dest_root(dest_rel)
+    backup_root = os.path.join(MODS_BACKUP, kind, dest_rel)
+    known = set(entry.get("files", []))
+    applied = []
+    for root, _dirs, names in os.walk(src):
+        for name in names:
+            absf = os.path.join(root, name)
+            rel = os.path.relpath(absf, src)
+            dest = os.path.join(dest_root, rel)
+            backup = os.path.join(backup_root, rel)
+            # Never back up our own previously applied mod as if it were the
+            # user's original file.
+            if (
+                rel not in known
+                and os.path.exists(dest)
+                and not os.path.exists(backup)
+            ):
+                os.makedirs(os.path.dirname(backup), exist_ok=True)
+                shutil.copy2(dest, backup)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copy2(absf, dest)
+            applied.append(rel)
+    return sorted(applied)
+
+
+def apply_custom_mod(kind, src_dir):
+    """Store a folder picked in the file manager and apply it to the overlay."""
+    if kind not in MODS_SRC:
+        raise ValueError(f"unknown mod type: {kind}")
+    if not os.path.isdir(src_dir):
+        raise RuntimeError("Please select a folder.")
+    if not any(names for _r, _d, names in os.walk(src_dir)):
+        raise RuntimeError("The selected folder is empty.")
+    remove_custom_mod(kind)
+    stored = MODS_SRC[kind]
+    shutil.rmtree(stored, ignore_errors=True)
+    os.makedirs(os.path.dirname(stored), exist_ok=True)
+    shutil.copytree(src_dir, stored)
+    dest_rel = ""
+    if kind == "skybox" and not os.path.isdir(os.path.join(src_dir, "sky")):
+        # A folder of sky .tex files belongs under textures/sky/.
+        dest_rel = "sky"
+    entry = {
+        "name": os.path.basename(os.path.normpath(src_dir)),
+        "dest": dest_rel,
+    }
+    entry["files"] = _apply_mod_tree(kind, entry)
+    state = _read_mods_state()
+    state[kind] = entry
+    _write_mods_state(state)
+    return entry
+
+
+def apply_custom_mods():
+    """Re-assert the manual mods (they win over the Dark textures pack)."""
+    state = _read_mods_state()
+    changed = False
+    for kind in MODS_SRC:
+        entry = state.get(kind)
+        if not entry:
+            continue
+        files = _apply_mod_tree(kind, entry)
+        if files != entry.get("files"):
+            entry["files"] = files
+            changed = True
+    if changed:
+        _write_mods_state(state)
+
+
+def remove_custom_mod(kind):
+    """Undo a manual mod: restore backed-up originals and delete the rest."""
+    state = _read_mods_state()
+    entry = state.get(kind)
+    if not entry:
+        return
+    dest_rel = entry.get("dest", "")
+    dest_root = _mod_dest_root(dest_rel)
+    backup_root = os.path.join(MODS_BACKUP, kind, dest_rel)
+    for rel in entry.get("files", []):
+        dest = os.path.join(dest_root, rel)
+        backup = os.path.join(backup_root, rel)
+        if os.path.exists(backup):
+            try:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copy2(backup, dest)
+                os.remove(backup)
+            except OSError:
+                pass
+        else:
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+    _prune_empty(backup_root)
+    _prune_empty(os.path.join(MODS_BACKUP, kind))
+    _prune_empty(dest_root)
+    shutil.rmtree(MODS_SRC[kind], ignore_errors=True)
+    state.pop(kind, None)
+    _write_mods_state(state)
+
+
+def mods_backup_stats():
+    """Return (file_count, total_bytes) of the mod backup folder."""
+    files = 0
+    total = 0
+    for root, _dirs, names in os.walk(MODS_BACKUP):
+        for name in names:
+            files += 1
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return files, total
+
+
+def reset_all_mods():
+    """Remove every manual mod and restore the backed-up originals."""
+    for kind in MODS_SRC:
+        remove_custom_mod(kind)
+
+
+# Online mod finder. Helix only lists/opens pages; it never downloads or
+# installs anything from the internet by itself.
+GITHUB_API = "https://api.github.com/search/repositories"
+MOD_SITES = ("github.com", "wearedevs.net", "gamebanana.com", "robloxden.com")
+
+
+def github_mod_search_url(query):
+    q = urllib.parse.quote_plus(f"{query} roblox mod".strip())
+    return f"{GITHUB_API}?q={q}&sort=stars&order=desc&per_page=8"
+
+
+def site_mod_search_url(site, query):
+    q = urllib.parse.quote_plus(f"roblox mod {query} site:{site}".strip())
+    return "https://duckduckgo.com/?q=" + q
+
+
+def parse_github_repos(payload):
+    """Turn a GitHub search payload into simple result dicts."""
+    out = []
+    for item in (payload or {}).get("items", []) or []:
+        if not isinstance(item, dict):
+            continue
+        out.append(
+            {
+                "name": item.get("full_name") or item.get("name") or "?",
+                "stars": int(item.get("stargazers_count") or 0),
+                "description": item.get("description") or "",
+                "url": item.get("html_url") or "",
+                "branch": item.get("default_branch") or "main",
+            }
+        )
+    return out
+
+
+def fetch_github_repos(query, timeout=15):
+    """Query the GitHub repository search (network; call from a thread)."""
+    req = urllib.request.Request(
+        github_mod_search_url(query),
+        headers={
+            "User-Agent": "Helix-Launcher",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    return parse_github_repos(payload)
+
+
+# Texture-like files we accept from downloaded mods. Everything else in an
+# archive is ignored, so a repo's screenshots/docs/executables never land in
+# the game overlay.
+MOD_TEXTURE_EXTS = (".dds", ".tex", ".ktx", ".ktx2", ".png", ".jpg",
+                    ".jpeg", ".webp")
+MOD_SKIP_PARTS = ("screenshots", "screenshot", "docs", "doc", ".github",
+                  "preview", "previews")
+MOD_MAX_DOWNLOAD = 150 * 1024 * 1024
+
+
+def github_archive_url(repo):
+    """Source zip of a repo's default branch (no API rate limit)."""
+    owner_repo = repo.get("name", "")
+    branch = repo.get("branch") or "main"
+    return (
+        f"https://codeload.github.com/{owner_repo}/zip/refs/heads/{branch}"
+    )
+
+
+def download_file(url, dest, max_bytes=MOD_MAX_DOWNLOAD, timeout=60):
+    """Download an http(s) file with a hard size cap."""
+    if not url.startswith(("https://", "http://")):
+        raise RuntimeError("Only http(s) links are supported.")
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "Helix-Launcher"}
+    )
+    total = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp, \
+            open(dest, "wb") as out:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise RuntimeError("The download is too large.")
+            out.write(chunk)
+    return total
+
+
+def safe_extract_zip(archive, dest):
+    """Extract only texture files, rejecting traversal and symlinks."""
+    os.makedirs(dest, exist_ok=True)
+    dest_real = os.path.realpath(dest)
+    with zipfile.ZipFile(archive) as z:
+        for info in z.infolist():
+            name = info.filename
+            if name.endswith("/"):
+                continue
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                continue  # symlink
+            ext = os.path.splitext(name)[1].lower()
+            if ext not in MOD_TEXTURE_EXTS:
+                continue
+            parts = [p.lower() for p in name.split("/")[:-1]]
+            if any(p in MOD_SKIP_PARTS for p in parts):
+                continue
+            target = os.path.realpath(os.path.join(dest, name))
+            if not target.startswith(dest_real + os.sep):
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with z.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+
+
+def detect_mod_root(root):
+    """Return (kind, path, file_count) for an extracted mod tree.
+
+    kind is "textures" or "skybox"; path is the folder to hand to
+    apply_custom_mod().
+    """
+    tex = []
+    sky = []
+    for base, dirs, names in os.walk(root):
+        dirs[:] = [
+            d for d in dirs
+            if not d.startswith(".") and d != "__MACOSX"
+            and d.lower() not in MOD_SKIP_PARTS
+        ]
+        for name in names:
+            ext = os.path.splitext(name)[1].lower()
+            if ext not in MOD_TEXTURE_EXTS:
+                continue
+            rel = os.path.relpath(os.path.join(base, name), root)
+            low = [p.lower() for p in rel.split(os.sep)[:-1]]
+            tex.append(rel)
+            if "sky" in low or name.lower().startswith(
+                ("sky512_", "indoor512_")
+            ):
+                sky.append(rel)
+    if not tex:
+        return None
+    if sky and len(sky) == len(tex):
+        rel = sky[0]
+        parts = rel.split(os.sep)[:-1]
+        low = [p.lower() for p in parts]
+        if "sky" in low:
+            base_parts = parts[: low.index("sky")]
+        else:
+            base_parts = parts
+        path = os.path.join(root, *base_parts) if base_parts else root
+        return ("skybox", path, len(sky))
+
+    material_dirs = []
+    for rel in tex:
+        parts = rel.split(os.sep)[:-1]
+        if parts:
+            material_dirs.append(tuple(parts))
+    if not material_dirs:
+        return ("textures", root, len(tex))
+    unique = sorted(set(material_dirs))
+    if len(unique) == 1:
+        base = unique[0][:-1]
+    else:
+        common = list(unique[0])
+        for d in unique[1:]:
+            i = 0
+            while i < len(common) and i < len(d) and common[i] == d[i]:
+                i += 1
+            common = common[:i]
+        base = tuple(common)
+    path = os.path.join(root, *base) if base else root
+    return ("textures", path, len(tex))
+
+
+def roblox_downloaded():
+    """True once the Roblox client package exists (downloaded by the client)."""
+    try:
+        return os.path.getsize(ROBLOX_PKG) > 1_000_000
+    except OSError:
+        return False
+
+
+def ram_summary(soft_mb):
+    if not load_ram_limit() or soft_mb == 0:
+        return "RAM limit: off"
+    return f"RAM cap {soft_mb / 1000:.1f} GB"
+
+
+class Launcher:
+    def __init__(self):
+        self.profile = current_profile()
+        self._install_css()
+
+        icon_path = ICON if os.path.exists(ICON) else FALLBACK_ICON
+
+        self.win = Gtk.Window(title="Helix")
+        self.win.set_default_size(520, 440)
+        self.win.set_size_request(520, 440)
+        self.win.set_position(Gtk.WindowPosition.CENTER)
+        # Fixed size: maximizing/scaling showed UI glitches, so the window
+        # cannot be maximized or resized.
+        self.win.set_resizable(False)
+        self.win.connect("destroy", Gtk.main_quit)
+        self.win.get_style_context().add_class("helix")
+        self._enable_rgba(self.win)
+        try:
+            self.win.set_icon_from_file(icon_path)
+        except Exception:
+            pass
+
+        header = Gtk.HeaderBar()
+        header.set_show_close_button(True)
+        header.set_title("Helix")
+        header.get_style_context().add_class("helix-header")
+        self.win.set_titlebar(header)
+
+        # Gear / settings icon
+        gear = Gtk.Button()
+        gear.set_tooltip_text("Settings")
+        gear.set_relief(Gtk.ReliefStyle.NONE)
+        gear.get_style_context().add_class("helix-gear")
+        try:
+            gear.set_image(
+                Gtk.Image.new_from_icon_name("emblem-system-symbolic", Gtk.IconSize.BUTTON)
+            )
+        except Exception:
+            gear.set_label("\u2699")
+        gear.connect("clicked", self.open_settings)
+        header.pack_end(gear)
+
+        # Utility menu: quick actions and overlays.
+        util = Gtk.MenuButton()
+        util.set_tooltip_text("Utilities")
+        util.set_relief(Gtk.ReliefStyle.NONE)
+        util.get_style_context().add_class("helix-gear")
+        try:
+            util.set_image(
+                Gtk.Image.new_from_icon_name(
+                    "applications-utilities-symbolic", Gtk.IconSize.BUTTON
+                )
+            )
+        except Exception:
+            util.set_label("\u22ee")
+        menu = Gtk.Menu()
+
+        def add_item(label, icon_name, callback):
+            item = Gtk.MenuItem()
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            img = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU)
+            lbl = Gtk.Label(label=label)
+            lbl.set_xalign(0)
+            row.pack_start(img, False, False, 0)
+            row.pack_start(lbl, True, True, 0)
+            item.add(row)
+            item.connect("activate", lambda *_: callback())
+            menu.append(item)
+            return item
+
+        # Header row with a close button, so the menu can be dismissed
+        # without moving back to the trigger.
+        head_item = Gtk.MenuItem()
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        head.get_style_context().add_class("helix-menu-header")
+        head_lbl = Gtk.Label(label="Utilities")
+        head_lbl.set_xalign(0)
+        head_lbl.get_style_context().add_class("helix-menu-title")
+        close_btn = Gtk.Button()
+        close_btn.set_relief(Gtk.ReliefStyle.NONE)
+        close_btn.set_tooltip_text("Close")
+        close_btn.get_style_context().add_class("helix-menu-close")
+        close_btn.set_image(
+            Gtk.Image.new_from_icon_name(
+                "window-close-symbolic", Gtk.IconSize.MENU
+            )
+        )
+        close_btn.connect("clicked", lambda *_: menu.popdown())
+        head.pack_start(head_lbl, True, True, 0)
+        head.pack_end(close_btn, False, False, 0)
+        head_item.add(head)
+        menu.append(head_item)
+        menu.append(Gtk.SeparatorMenuItem())
+
+        add_item("Restart Roblox", "view-refresh-symbolic", self.restart_client)
+        self.stop_item = add_item(
+            "Stop Roblox", "process-stop-symbolic", self.stop_client
+        )
+        menu.append(Gtk.SeparatorMenuItem())
+        add_item("Open logs", "text-x-generic-symbolic", self.open_logs)
+        menu.append(Gtk.SeparatorMenuItem())
+        add_item("Credits", "help-about-symbolic", self.open_credits)
+
+        menu.show_all()
+        util.set_popup(menu)
+        header.pack_end(util)
+        self.util_btn = util
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_border_width(28)
+        box.set_valign(Gtk.Align.CENTER)
+        box.set_halign(Gtk.Align.FILL)
+        box.get_style_context().add_class("helix-body")
+        self.win.add(box)
+
+        img = None
+        if os.path.exists(icon_path):
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_size(icon_path, 88, 88)
+                img = Gtk.Image.new_from_pixbuf(pb)
+            except Exception:
+                img = None
+        if img is None:
+            img = Gtk.Image.new_from_icon_name("applications-games", Gtk.IconSize.DIALOG)
+        box.pack_start(img, False, False, 0)
+
+        desc = Gtk.Label()
+        desc.set_markup(f"<small>{GLib.markup_escape_text(DESCRIPTION)}</small>")
+        desc.set_line_wrap(True)
+        desc.set_justify(Gtk.Justification.CENTER)
+        desc.set_max_width_chars(56)
+        desc.get_style_context().add_class("helix-desc")
+        box.pack_start(desc, False, False, 0)
+
+        # Live status above the main button: is Roblox running or not?
+        self.run_status = Gtk.Label()
+        self.run_status.set_justify(Gtk.Justification.CENTER)
+        self.run_status.set_max_width_chars(60)
+        self.run_status.get_style_context().add_class("helix-status")
+        self.run_status.get_style_context().add_class("helix-chip")
+        box.pack_start(self.run_status, False, False, 0)
+
+        self.launch_btn = Gtk.Button(label="Launch Roblox")
+        self.launch_btn.get_style_context().add_class("helix-launch")
+        self.launch_btn.set_size_request(-1, 54)
+        self.launch_btn.connect("clicked", self.on_launch_clicked)
+        box.pack_start(self.launch_btn, False, False, 0)
+
+        self.spinner = Gtk.Spinner()
+        self.spinner.get_style_context().add_class("helix-spinner")
+        self.spinner.set_no_show_all(True)
+        box.pack_start(self.spinner, False, False, 0)
+
+        self.status = Gtk.Label()
+        self.status.set_line_wrap(True)
+        self.status.set_justify(Gtk.Justification.CENTER)
+        self.status.set_max_width_chars(60)
+        self.status.get_style_context().add_class("helix-status")
+        box.pack_start(self.status, False, False, 0)
+        self.update_status()
+
+        self._lock_fd = None
+        self._launch_proc = None
+        self._miss_count = 0
+        self._launching = False
+        self._stopping = False
+        self._client_is_running = False
+        if roblox_downloaded():
+            self.win.show_all()
+        else:
+            # First run: the Roblox client is not downloaded yet. Show the
+            # client's own download / sign-in window (labelled Helix) and
+            # keep the launcher interface hidden until the download is done.
+            self._download_and_wait()
+        # Keep the status line and button in sync with the client (every 5 s).
+        self._refresh_running_ui()
+        GLib.timeout_add(5000, self._monitor_client)
+
+        # Ctrl+H (while Roblox is focused) opens the utilities overlay.
+        self.overlay = None
+        self._hotkey = XHotkeyListener(self.toggle_overlay)
+        self._hotkey.start()
+
+    # ------------------------------------------------------------------ #
+    # Running / stopped state                                            #
+    # ------------------------------------------------------------------ #
+    def _set_running_ui(self, running, busy=None):
+        # "Stop Roblox" is only actionable while a client window exists.
+        stop_item = getattr(self, "stop_item", None)
+        if stop_item is not None:
+            stop_item.set_sensitive(bool(running))
+        if busy == "launching":
+            self.run_status.set_markup(
+                "<span foreground='#4d9aff'>\u25cf Launching Roblox\u2026</span>"
+            )
+            self.launch_btn.set_label("Launching\u2026")
+        elif busy == "stopping":
+            self.run_status.set_markup(
+                "<span foreground='#e0a43c'>\u25cf Stopping Roblox\u2026</span>"
+            )
+            self.launch_btn.set_label("Stopping\u2026")
+        elif running:
+            self.run_status.set_markup(
+                "<span foreground='#3fbf7f'>\u25cf Roblox is running</span>"
+            )
+            self.launch_btn.set_label("Stop Roblox")
+        else:
+            self.run_status.set_markup(
+                "<span foreground='#98a1b0'>\u25cf Roblox is not running</span>"
+            )
+            self.launch_btn.set_label("Launch Roblox")
+
+    def _refresh_running_ui(self):
+        # "Running" means the Roblox window exists. The flatpak process can be
+        # up earlier (Sober's own startup), which made the button say
+        # "Stop Roblox" before any Roblox window had opened.
+        running = bool(self._find_window())
+        self._client_is_running = running
+        if not (self._launching or self._stopping):
+            self._set_running_ui(running)
+        return running
+
+    def _monitor_client(self):
+        # Don't fight the launch/stop flows, and only while the UI is visible.
+        if not self.win.get_visible():
+            return True
+        running = self._refresh_running_ui()
+        if not running:
+            self._stop_fps_overlay()
+        # Safety net: if a client window is already on screen, never stay
+        # stuck in the "Launching..." state (a WM_CLASS we did not expect
+        # used to leave the button disabled and the status frozen forever).
+        if self._launching and running:
+            self._on_client_ready()
+            wid = self._find_window()
+            if wid:
+                self._attach_loading_splash(wid)
+                self._start_fps_overlay(wid)
+        # Keep the title watcher alive for the whole session. It can die
+        # (e.g. an old instance won the lock race); without this a late
+        # client window would show "Sober" until the game window opens.
+        now = time.time()
+        if (
+            running
+            and not self._stopping
+            and not self._watcher_alive()
+            and now - getattr(self, "_watcher_try", 0) > 6
+        ):
+            self._watcher_try = now
+            self._start_watcher()
+        return True
+
+    # ------------------------------------------------------------------ #
+    # Ctrl+H utilities overlay                                           #
+    # ------------------------------------------------------------------ #
+    def toggle_overlay(self):
+        if self.overlay is None:
+            self._build_overlay()
+        if self.overlay.get_visible():
+            self.overlay.hide()
+        else:
+            self._refresh_overlay()
+            self.overlay.show_all()
+            self.overlay.present()
+        return False
+
+    def _switch_row(self, box, text, active, on_toggle):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl = Gtk.Label(label=text)
+        lbl.set_xalign(0)
+        sw = Gtk.Switch()
+        sw.set_active(active)
+        sw.set_valign(Gtk.Align.CENTER)
+        sw.connect("notify::active", lambda s, _p: on_toggle(s))
+        row.pack_start(lbl, True, True, 0)
+        row.pack_end(sw, False, False, 0)
+        box.pack_start(row, False, False, 0)
+        return sw
+
+    def _build_overlay(self):
+        w = Gtk.Window(title="Helix utilities")
+        w.set_decorated(False)
+        w.set_keep_above(True)
+        w.set_skip_taskbar_hint(True)
+        w.set_skip_pager_hint(True)
+        w.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+        w.set_resizable(False)
+        w.get_style_context().add_class("helix")
+        self._enable_rgba(w)
+        w.connect("delete-event", lambda *_: (w.hide(), True)[1])
+        w.connect("key-press-event", self._overlay_key)
+        sw, _sh = self._screen_size()
+        w.move(sw - 330, 80)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(14)
+        box.get_style_context().add_class("helix-overlay")
+        w.add(box)
+
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        title = Gtk.Label()
+        title.set_markup("<b>Helix utilities</b>")
+        title.set_xalign(0)
+        head.pack_start(title, True, True, 0)
+        close = Gtk.Button(label="\u2715")
+        close.set_relief(Gtk.ReliefStyle.NONE)
+        close.get_style_context().add_class("helix-gear")
+        close.connect("clicked", lambda *_: w.hide())
+        head.pack_end(close, False, False, 0)
+        box.pack_start(head, False, False, 0)
+
+        self.ov_stats = Gtk.Label()
+        self.ov_stats.set_xalign(0)
+        self.ov_stats.set_line_wrap(True)
+        self.ov_stats.get_style_context().add_class("helix-status")
+        box.pack_start(self.ov_stats, False, False, 0)
+
+        box.pack_start(Gtk.Separator(), False, False, 4)
+
+        for text, action in (
+            ("Restart Roblox", lambda: (self.restart_client(), w.hide())),
+            ("Stop Roblox", lambda: (self.stop_client(), w.hide())),
+        ):
+            btn = Gtk.Button(label=text)
+            btn.connect("clicked", lambda _b, f=action: f())
+            box.pack_start(btn, False, False, 0)
+            if text == "Stop Roblox":
+                self.ov_stop = btn
+
+        box.pack_start(Gtk.Separator(), False, False, 4)
+
+        self._switch_row(
+            box, "VSync (next launch)", load_opt("vsync", 0),
+            lambda s: save_opt("vsync", s.get_active()),
+        )
+
+        box.pack_start(Gtk.Separator(), False, False, 4)
+
+        sett = Gtk.Button(label="Open Helix settings")
+        sett.connect("clicked", lambda *_: (w.hide(), self.open_settings()))
+        box.pack_start(sett, False, False, 0)
+
+        self.overlay = w
+        w.show_all()
+        w.hide()
+        GLib.timeout_add(1000, self._overlay_tick)
+
+    def _dark_restart_hint(self):
+        """A running client keeps the old textures in memory until restart."""
+        try:
+            if self._client_running() or self._find_window():
+                subprocess.run(
+                    ["notify-send", "Helix",
+                     "Restart Roblox to apply the texture change."],
+                    check=False,
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _overlay_key(self, _w, event):
+        ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        if event.keyval == Gdk.KEY_Escape or (
+            ctrl and event.keyval in (Gdk.KEY_h, Gdk.KEY_H)
+        ):
+            self.overlay.hide()
+            return True
+        return False
+
+    def _overlay_tick(self):
+        if self.overlay is not None and self.overlay.get_visible():
+            self._refresh_overlay()
+        return True
+
+    def _refresh_overlay(self):
+        try:
+            mem = {}
+            with open("/proc/meminfo", encoding="utf-8") as f:
+                for line in f:
+                    key, val = line.split(":", 1)
+                    mem[key] = int(val.split()[0]) // 1024
+            total = mem.get("MemTotal", 0)
+            used = total - mem.get("MemAvailable", total)
+        except Exception:  # noqa: BLE001
+            total = used = 0
+        try:
+            with open("/proc/loadavg", encoding="utf-8") as f:
+                load = float(f.read().split()[0])
+            cores = os.cpu_count() or 1
+            cpu = min(100, int(load / cores * 100))
+        except Exception:  # noqa: BLE001
+            cpu = 0
+        temp = ""
+        try:
+            with open(
+                "/sys/class/thermal/thermal_zone0/temp", encoding="utf-8"
+            ) as f:
+                temp = f" \u00b7 CPU {int(f.read()) // 1000}\u00b0C"
+        except Exception:  # noqa: BLE001
+            pass
+
+        running = bool(self._find_window())
+        state = "running" if running else "not running"
+        ov_stop = getattr(self, "ov_stop", None)
+        if ov_stop is not None:
+            ov_stop.set_sensitive(running)
+        self.ov_stats.set_markup(
+            f"<small>Roblox: <b>{state}</b>{temp}\n"
+            f"RAM: <b>{used / 1024:.1f}</b> / {total / 1024:.1f} GB \u00b7 "
+            f"CPU load: <b>{cpu}%</b></small>"
+        )
+
+    def on_launch_clicked(self, *_args):
+        if self._client_is_running or self._find_window():
+            self.stop_client()
+        else:
+            self.launch()
+
+    def stop_client(self, *_args):
+        """Close Roblox without blocking the UI while it shuts down."""
+        if self._stopping or self._launching:
+            return
+        self._stopping = True
+        # Tell the watchdog this close is deliberate (no crash restart).
+        try:
+            with open(USER_STOP, "w", encoding="utf-8") as f:
+                f.write("1")
+        except OSError:
+            pass
+        self.launch_btn.set_sensitive(False)
+        self._set_running_ui(True, busy="stopping")
+        self.spinner.show()
+        self.spinner.start()
+
+        def worker():
+            self._kill_client()
+            GLib.idle_add(self._stopped)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _stopped(self):
+        self._stopping = False
+        self.spinner.stop()
+        self.spinner.hide()
+        self._hide_loading_splash()
+        self._stop_fps_overlay()
+        running = bool(self._client_running() or self._find_window())
+        self._client_is_running = running
+        self._set_running_ui(running)
+        self.launch_btn.set_sensitive(True)
+        self.update_status()
+        return False
+
+    def _on_client_ready(self):
+        """The client window is up: switch the launcher to the running state."""
+        self._launching = False
+        self._release_lock()
+        self.spinner.stop()
+        self.spinner.hide()
+        self._client_is_running = True
+        # The button was disabled for the launch flow; make Stop actionable
+        # again now that a client window exists.
+        self.launch_btn.set_sensitive(True)
+        self._set_running_ui(True)
+        # Restore the profile/goal summary that the launch message replaced.
+        self.update_status()
+        return False
+
+    # ------------------------------------------------------------------ #
+    # Custom loading screen                                              #
+    # ------------------------------------------------------------------ #
+    # How long the splash covers the client window.
+    SPLASH_SECONDS = 10.0
+    # Safety cap while waiting for a client window that never opens.
+    SPLASH_MAX_WAIT = 45.0
+    SPLASH_TICK_MS = 80          # ~12 fps: smooth enough, cheap on old GPUs
+    SPLASH_BAR_W = 520
+    SPLASH_BAR_H = 14
+    # "Roblox is loading..." — the three dots blink in a wave, alternating
+    # cyan and blue. Each entry is one frame's dot colours.
+    SPLASH_DOT_STEP = 0.18
+    SPLASH_DOT_DIM = "#3a3f46"
+    SPLASH_DOT_STATES = (
+        ("#00E5FF", "#1a6be0", SPLASH_DOT_DIM),
+        ("#1a6be0", "#00E5FF", "#1a6be0"),
+        (SPLASH_DOT_DIM, "#1a6be0", "#00E5FF"),
+        ("#00E5FF", SPLASH_DOT_DIM, "#1a6be0"),
+        ("#1a6be0", "#00E5FF", SPLASH_DOT_DIM),
+        (SPLASH_DOT_DIM, "#00E5FF", "#1a6be0"),
+    )
+
+    def _update_splash_dots(self, step):
+        """Repaint 'Roblox is loading...' with blinking blue/cyan dots."""
+        if getattr(self, "_splash_title", None) is None:
+            return
+        step %= len(self.SPLASH_DOT_STATES)
+        if step == getattr(self, "_splash_dot_state", -1):
+            return
+        self._splash_dot_state = step
+        dots = "".join(
+            f"<span foreground='{c}'>.</span>"
+            for c in self.SPLASH_DOT_STATES[step]
+        )
+        self._splash_title.set_markup("Roblox is loading" + dots)
+
+    @staticmethod
+    def _window_geometry(wid):
+        """Absolute client-area geometry of an X window, or None."""
+        try:
+            out = subprocess.run(
+                ["xwininfo", "-id", wid], capture_output=True, text=True,
+                timeout=3,
+            ).stdout
+            vals = {}
+            for line in out.splitlines():
+                key = line.split(":", 1)[0].strip()
+                if key == "Absolute upper-left X":
+                    vals["x"] = int(line.split(":", 1)[1])
+                elif key == "Absolute upper-left Y":
+                    vals["y"] = int(line.split(":", 1)[1])
+                elif key == "Width":
+                    vals["w"] = int(line.split(":", 1)[1])
+                elif key == "Height":
+                    vals["h"] = int(line.split(":", 1)[1])
+            if {"x", "y", "w", "h"} <= vals.keys():
+                return vals["x"], vals["y"], vals["w"], vals["h"]
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    @staticmethod
+    def _maximized_geometry():
+        """Work area of the primary monitor (maximized, panels respected)."""
+        try:
+            screen = Gdk.Screen.get_default()
+            if screen is not None:
+                wa = screen.get_monitor_workarea(0)
+                if wa.width > 0 and wa.height > 0:
+                    return wa.x, wa.y, wa.width, wa.height
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            screen = Gdk.Screen.get_default()
+            if screen is not None:
+                return 0, 0, screen.get_width(), screen.get_height()
+        except Exception:  # noqa: BLE001
+            pass
+        return 0, 0, 1024, 600
+
+    def _pin_splash(self):
+        """Keep the loading screen maximized and above everything else."""
+        win = getattr(self, "_splash_win", None)
+        geo = getattr(self, "_splash_geo", None)
+        if win is None or not geo:
+            return
+        x, y, w, h = geo
+        try:
+            gdkwin = win.get_window()
+            if gdkwin is None:
+                return
+            xid = gdkwin.get_xid()
+            subprocess.run(
+                ["wmctrl", "-i", "-r", hex(xid), "-e", f"0,{x},{y},{w},{h}"],
+                check=False,
+            )
+            subprocess.run(
+                ["wmctrl", "-i", "-r", hex(xid), "-b", "add,above"],
+                check=False,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _show_loading_splash(self, wid=None):
+        """Show the maximized Helix loading screen.
+
+        Called as soon as Launch is pressed, so it is already on screen
+        before the Roblox client window opens (usually several seconds
+        before the game UI is ready). It stays for SPLASH_SECONDS after the
+        client window appears.
+        """
+        if getattr(self, "_splash_win", None) is not None:
+            if wid:
+                self._attach_loading_splash(wid)
+            return
+        x, y, w, h = self._maximized_geometry()
+        if w < 320 or h < 240:
+            return
+
+        win = Gtk.Window()
+        win.set_title("Helix loading")
+        win.set_decorated(False)
+        win.set_resizable(False)
+        win.set_skip_taskbar_hint(True)
+        win.set_skip_pager_hint(True)
+        win.set_keep_above(True)
+        win.set_accept_focus(False)
+        win.set_focus_on_map(False)
+        win.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+        win.get_style_context().add_class("helix-splash")
+        win.set_default_size(w, h)
+        win.move(x, y)
+        self._splash_geo = (x, y, w, h)
+
+        holder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        holder.set_valign(Gtk.Align.CENTER)
+        holder.set_halign(Gtk.Align.CENTER)
+        win.add(holder)
+
+        logo = Gtk.Image()
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(ICON, 132, 132, True)
+            logo.set_from_pixbuf(pb)
+        except Exception:  # noqa: BLE001
+            logo.set_from_icon_name("applications-games", Gtk.IconSize.DIALOG)
+        holder.pack_start(logo, False, False, 0)
+
+        title = Gtk.Label()
+        title.get_style_context().add_class("helix-splash-title")
+        holder.pack_start(title, False, False, 12)
+        self._splash_title = title
+        self._splash_dot_state = -1
+        self._update_splash_dots(0)
+
+        bar = Gtk.DrawingArea()
+        bar.set_size_request(self.SPLASH_BAR_W, self.SPLASH_BAR_H)
+        bar.connect("draw", self._splash_draw)
+        holder.pack_start(bar, False, False, 0)
+
+        pct = Gtk.Label(label="0%")
+        pct.get_style_context().add_class("helix-splash-sub")
+        holder.pack_start(pct, False, False, 12)
+
+        self._splash_win = win
+        self._splash_bar = bar
+        self._splash_pct = pct
+        self._splash_progress = 0.02
+        self._splash_started = time.time()
+        self._splash_attached_at = time.time() if wid else None
+        self._splash_resume = 0.02
+        self._splash_wid = wid
+        self._splash_job = GLib.timeout_add(self.SPLASH_TICK_MS, self._splash_tick)
+        win.connect("map-event", self._splash_click_through)
+        win.show_all()
+        # Clicks pass through the full-screen splash, so make the launcher
+        # underneath insensitive while it is up: a stray click must never
+        # press Stop/Launch behind the loading screen.
+        try:
+            if getattr(self, "win", None) is not None:
+                self.win.set_sensitive(False)
+        except Exception:  # noqa: BLE001
+            pass
+        # map-event can fire before the X window is actually mapped; pin the
+        # geometry again shortly after so the WM cannot place it elsewhere.
+        GLib.timeout_add(
+            150, lambda: (self._splash_click_through(win, None), False)[1]
+        )
+
+    @staticmethod
+    def _rounded_rect(cr, x, y, w, h, r):
+        r = max(0.0, min(r, w / 2.0, h / 2.0))
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+        cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+
+    def _splash_draw(self, area, cr):
+        w = area.get_allocated_width()
+        h = area.get_allocated_height()
+        r = h / 2.0
+        # Track
+        cr.set_source_rgba(1, 1, 1, 0.10)
+        self._rounded_rect(cr, 0, 0, w, h, r)
+        cr.fill()
+        # Fill: cyan -> cobalt, matching the Helix logo
+        p = max(0.0, min(1.0, self._splash_progress))
+        fw = w * p
+        if fw > 1.0:
+            if _cairo is not None:
+                grad = _cairo.LinearGradient(0, 0, w, 0)
+                grad.add_color_stop_rgb(0.0, 0.0, 0.898, 1.0)   # #00E5FF
+                grad.add_color_stop_rgb(1.0, 0.0, 0.278, 0.671)  # #0047AB
+                cr.set_source(grad)
+            else:
+                cr.set_source_rgb(0.102, 0.419, 0.878)  # #1a6be0
+            self._rounded_rect(cr, 0, 0, max(fw, h), h, r)
+            cr.fill()
+        return False
+
+    def _attach_loading_splash(self, wid):
+        """Start the splash countdown once the client window is up.
+
+        The splash stays maximized over the whole screen (it is not shrunk
+        to the client); this starts its visible countdown and re-pins it, in
+        case the window manager moved it while the client was opening.
+        """
+        win = getattr(self, "_splash_win", None)
+        if win is None:
+            self._show_loading_splash(wid)
+            return
+        if getattr(self, "_splash_attached_at", None) is None:
+            self._splash_resume = max(
+                0.02, min(0.7, getattr(self, "_splash_progress", 0.02))
+            )
+            self._splash_attached_at = time.time()
+        self._pin_splash()
+
+    def _splash_tick(self):
+        if getattr(self, "_splash_win", None) is None:
+            return False
+        now = time.time()
+        total = now - self._splash_started
+        # Blink the "..." in a wave, alternating cyan and blue.
+        self._update_splash_dots(int(total / self.SPLASH_DOT_STEP))
+        attached = getattr(self, "_splash_attached_at", None)
+        if attached is None:
+            # Still waiting for the client window: creep towards 70% so the
+            # bar looks alive without finishing before the game appears.
+            eased = min(0.70, 0.02 + total * 0.035)
+            if total >= self.SPLASH_MAX_WAIT:
+                self._hide_loading_splash()
+                return False
+        else:
+            elapsed = now - attached
+            t = min(1.0, elapsed / self.SPLASH_SECONDS)
+            # Ease-out cubic: fast at first, settles smoothly near the end.
+            eased = 1.0 - (1.0 - t) ** 3
+            if elapsed >= self.SPLASH_SECONDS:
+                self._hide_loading_splash()
+                return False
+        # Once attached, continue from the level reached while waiting so the
+        # bar never jumps backwards.
+        resume = getattr(self, "_splash_resume", 0.02) if attached is not None else 0.02
+        shown = resume + (1.0 - resume) * eased if attached is not None else eased
+        self._splash_progress = max(0.02, min(1.0, shown))
+        try:
+            self._splash_bar.queue_draw()
+            self._splash_pct.set_text(f"{int(max(0.0, min(1.0, eased)) * 100)}%")
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+    def _hide_loading_splash(self):
+        win = getattr(self, "_splash_win", None)
+        self._splash_win = None
+        self._splash_attached_at = None
+        self._splash_wid = None
+        self._splash_geo = None
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+        # Clicks pass through the splash; re-enable the launcher so its
+        # buttons are usable again once the loading screen is gone.
+        try:
+            if getattr(self, "win", None) is not None:
+                self.win.set_sensitive(True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _splash_click_through(self, win, _event):
+        """Make the splash ignore clicks so the client keeps receiving them."""
+        # Some window managers ignore move() before the window is mapped, so
+        # pin the splash to the maximized work area again once it appears.
+        self._pin_splash()
+        try:
+            gdkwin = win.get_window()
+            if gdkwin is None:
+                return False
+            xid = gdkwin.get_xid()
+            x11 = ctypes.CDLL("libX11.so.6")
+            xext = ctypes.CDLL("libXext.so.6")
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x11.XFlush.argtypes = [ctypes.c_void_p]
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            xext.XShapeCombineRectangles.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int,
+            ]
+            dpy = x11.XOpenDisplay(None)
+            if dpy:
+                # dest kind 2 = ShapeInput, op 0 = ShapeSet, 0 rectangles:
+                # an empty input region means clicks pass straight through.
+                xext.XShapeCombineRectangles(
+                    dpy, xid, 2, 0, 0, None, 0, 0, 0
+                )
+                x11.XFlush(dpy)
+                x11.XCloseDisplay(dpy)
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    def _download_and_wait(self):
+        self._download_attempts = 0
+        self._start_watcher()
+        if not self._find_window() and self._sober_installed():
+            try:
+                os.makedirs(os.path.dirname(LOG), exist_ok=True)
+                logf = open(LOG, "a")
+                subprocess.Popen(
+                    [LAUNCH], stdout=logf, stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except Exception:  # noqa: BLE001
+                self.win.show_all()
+                return
+        GLib.timeout_add(2000, self._poll_download)
+
+    def _poll_download(self):
+        self._download_attempts += 1
+        if roblox_downloaded():
+            self.win.show_all()
+            return False
+        # Stop waiting after 10 minutes or when the client window is gone.
+        if self._download_attempts >= 300 or not self._client_running():
+            self.win.show_all()
+            return False
+        return True
+
+    @staticmethod
+    def _install_css():
+        try:
+            provider = Gtk.CssProvider()
+            css = Template(APP_CSS).substitute(_theme_colors())
+            provider.load_from_data(css.encode())
+            screen = Gdk.Screen.get_default()
+            if screen is not None:
+                Gtk.StyleContext.add_provider_for_screen(
+                    screen,
+                    provider,
+                    Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _enable_rgba(win):
+        """Use an RGBA visual so the rounded CSD corners are transparent."""
+        try:
+            screen = win.get_screen()
+            if screen is not None and screen.is_composited():
+                visual = screen.get_rgba_visual()
+                if visual is not None:
+                    win.set_visual(visual)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def update_status(self):
+        name = PROFILE_NAMES.get(self.profile, self.profile)
+        soft, _ = load_ram()
+        res = f"{load_render_scale()}%"
+        self.status.set_markup(
+            f"<small>Profile: <b>{name}</b> \u00b7 Render scale: <b>{res}</b> "
+            f"\u00b7 {ram_summary(soft)}</small>"
+        )
+
+    @staticmethod
+    def _find_window(game_only=False):
+        """Return the X window id of the running Roblox client, if any.
+
+        The actual game window (RobloxPlayer) is preferred over Sober's own
+        UI window. When ``game_only`` is true, only the game window counts,
+        so the launcher can wait for it before applying the resolution.
+        """
+        try:
+            out = subprocess.run(
+                ["wmctrl", "-lx"], capture_output=True, text=True, timeout=5
+            ).stdout
+        except Exception:  # noqa: BLE001
+            return None
+        fallback = None
+        for line in out.splitlines():
+            parts = line.split(None, 4)
+            if len(parts) < 3:
+                continue
+            wid, wmclass = parts[0], parts[2]
+            if "helix-launcher" in wmclass:
+                continue
+            for idx, cls in enumerate(CLIENT_WMCLASSES):
+                if cls in wmclass:
+                    if idx == 0:
+                        return wid  # the actual game window
+                    fallback = fallback or wid
+                    break
+        return None if game_only else fallback
+
+    @staticmethod
+    def _rename_window(wid):
+        # Sober names its window "Sober"; relabel it to Helix and focus it.
+        subprocess.run(["wmctrl", "-i", "-r", wid, "-N", "Helix"], check=False)
+        subprocess.run(["wmctrl", "-i", "-a", wid], check=False)
+
+    @staticmethod
+    def _start_watcher():
+        """Run the detached title watcher for the lifetime of the client."""
+        try:
+            subprocess.Popen(
+                [WATCH],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _watcher_alive():
+        """True when a helix-watch-rename process still holds the lock."""
+        try:
+            with open(RENAME_LOCK, encoding="utf-8") as f:
+                pid = int(f.read().strip())
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                return b"helix-watch-rename" in f.read()
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _start_fps_overlay(self, wid):
+        """Show the small click-through FPS badge over the client."""
+        self._stop_fps_overlay()
+        if not load_opt("fps_overlay", 0):
+            return
+        try:
+            self._fps_proc = subprocess.Popen(
+                [FPS_OVERLAY, "--window", wid],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:  # noqa: BLE001
+            self._fps_proc = None
+
+    def _stop_fps_overlay(self):
+        proc = getattr(self, "_fps_proc", None)
+        self._fps_proc = None
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _stop_watchdog():
+        """Stop a running freeze watchdog (used when the setting is off)."""
+        try:
+            with open(WATCHDOG_PID, encoding="utf-8") as f:
+                pid = int(f.read().strip())
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmdline = f.read()
+            if b"helix-watchdog" not in cmdline:
+                return
+        except OSError:
+            return
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+        # Wait for it to remove its pidfile, so a new watchdog can start.
+        for _ in range(15):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.2)
+        try:
+            with open(WATCHDOG_PID, encoding="utf-8") as f:
+                still = int(f.read().strip())
+            if still == pid:
+                os.unlink(WATCHDOG_PID)
+        except (OSError, ValueError):
+            pass
+
+    @staticmethod
+    def _start_watchdog():
+        """Run the low-memory freeze watchdog for this client session."""
+        if not load_auto_recover():
+            return
+        # Keep a healthy watchdog instead of killing/restarting it. This avoids
+        # a race where the replacement sees the old pidfile and exits.
+        try:
+            with open(WATCHDOG_PID, encoding="utf-8") as f:
+                pid = int(f.read().strip())
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                if b"helix-watchdog" in f.read():
+                    return
+        except (OSError, ValueError):
+            pass
+        try:
+            subprocess.Popen(
+                [WATCHDOG],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _client_pids():
+        try:
+            out = subprocess.run(
+                ["flatpak", "ps", "--columns=pid,application"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+        except Exception:  # noqa: BLE001
+            return []
+        pids = []
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "org.vinegarhq.Sober":
+                try:
+                    pids.append(int(parts[0]))
+                except ValueError:
+                    pass
+        return pids
+
+    def _kill_client(self):
+        subprocess.run(
+            ["flatpak", "kill", "org.vinegarhq.Sober"], check=False
+        )
+        for _ in range(12):
+            if not self._client_pids():
+                return
+            time.sleep(0.5)
+        for pid in self._client_pids():
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+
+    def restart_client(self):
+        """Kill a frozen client and launch a fresh one."""
+        subprocess.run(
+            ["notify-send", "Helix", "Restarting Roblox\u2026"], check=False
+        )
+        self._stop_watchdog()
+        self._kill_client()
+        try:
+            os.makedirs(os.path.dirname(LOG), exist_ok=True)
+            logf = open(LOG, "a")
+            subprocess.Popen(
+                [LAUNCH],
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.show_error(f"Could not restart Helix:\n{exc}")
+            return
+        self._start_watcher()
+        self._start_watchdog()
+        self._close()
+
+    @staticmethod
+    def _screen_size():
+        try:
+            screen = Gdk.Screen.get_default()
+            if screen is not None:
+                return screen.get_width(), screen.get_height()
+        except Exception:  # noqa: BLE001
+            pass
+        return 1366, 768
+
+    def _apply_render_scale(self):
+        """Write the saved Resolution scale into Sober's FastFlags."""
+        try:
+            _x, _y, w, h = self._maximized_geometry()
+            write_render_scale(w, h)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _resize_client(self, wid, on_done=None):
+        """Maximise the client window.
+
+        The window is always maximized now: Resolution scale (below) lowers
+        the internal render resolution instead of shrinking the window.
+
+        Runs as a chain of GLib timeouts instead of time.sleep() so the
+        launcher stays responsive.
+        """
+        commands = [
+            ["wmctrl", "-i", "-r", wid, "-b", "add,maximized_horz"],
+            ["wmctrl", "-i", "-r", wid, "-b", "add,maximized_vert"],
+        ]
+
+        def run_step(index):
+            if index >= len(commands):
+                if on_done:
+                    on_done()
+                return False
+            subprocess.run(commands[index], check=False)
+            GLib.timeout_add(450, run_step, index + 1)
+            return False
+
+        # Give the window manager a moment to finish maximizing the new window.
+        GLib.timeout_add(500, run_step, 0)
+
+    @staticmethod
+    def _launch_in_progress():
+        """True if another launcher is already waiting for the client window."""
+        import fcntl
+        try:
+            fd = os.open(MARKER, os.O_CREAT | os.O_RDWR, 0o644)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except OSError:
+            return True
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _acquire_lock(self):
+        import fcntl
+        try:
+            fd = os.open(MARKER, os.O_CREAT | os.O_RDWR, 0o644)
+        except OSError:
+            return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return None
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, str(os.getpid()).encode())
+        except OSError:
+            pass
+        self._lock_fd = fd
+        return fd
+
+    def _release_lock(self):
+        fd = getattr(self, "_lock_fd", None)
+        if fd is None:
+            return
+        try:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        self._lock_fd = None
+
+    @staticmethod
+    def _client_running():
+        """True if the Sober flatpak instance exists (even before its window)."""
+        try:
+            out = subprocess.run(
+                ["flatpak", "ps", "--columns=application"],
+                capture_output=True, text=True, timeout=5,
+            ).stdout
+            return "org.vinegarhq.Sober" in out.split()
+        except Exception:  # noqa: BLE001
+            return True  # don't abort the wait on a fluke
+
+    def _restore_button(self):
+        self.launch_btn.set_sensitive(True)
+        self.launch_btn.set_label("Launch Roblox")
+
+    def _close(self):
+        self._release_lock()
+        self.win.destroy()
+        Gtk.main_quit()
+
+    @staticmethod
+    def _sober_installed():
+        """True when the Sober flatpak is installed for this user or system."""
+        for scope in ([], ["--user"]):
+            try:
+                res = subprocess.run(
+                    ["flatpak", "info", *scope, "org.vinegarhq.Sober"],
+                    capture_output=True, text=True, timeout=8,
+                )
+                if res.returncode == 0:
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    def launch(self, *_args):
+        if self._launching or self._stopping:
+            return
+        # A fresh launch clears an earlier deliberate-stop marker.
+        try:
+            os.unlink(USER_STOP)
+        except OSError:
+            pass
+        # Client already running: rename/focus it and show the running state.
+        wid = self._find_window()
+        if wid:
+            self._start_watcher()
+            self._start_watchdog()
+            self._resize_client(
+                wid,
+                on_done=lambda: (
+                    self._rename_window(wid),
+                    self._on_client_ready(),
+                    self._start_fps_overlay(wid),
+                ),
+            )
+            return
+
+        # Another launcher window is already waiting for the client.
+        if self._launch_in_progress() or self._acquire_lock() is None:
+            subprocess.run(
+                ["notify-send", "Helix", "Already launching \u2014 please wait\u2026"],
+                check=False,
+            )
+            self._close()
+            return
+
+        if not self._sober_installed():
+            self._release_lock()
+            self.show_error(
+                "Helix cannot find the Roblox client on this device.\n\n"
+                "Install it once, then launch Helix again:\n\n"
+                "flatpak install flathub org.vinegarhq.Sober"
+            )
+            return
+
+        self._launching = True
+        self.launch_btn.set_sensitive(False)
+        self._set_running_ui(False, busy="launching")
+        self.status.set_markup(
+            "<small>Starting Helix\u2026 the client window will open by itself "
+            "(up to ~30 s on this PC)</small>"
+        )
+        self.spinner.show()
+        self.spinner.start()
+        # Show the maximized loading screen immediately, before the client
+        # starts, so it is always on screen ahead of the Roblox window.
+        self._show_loading_splash(None)
+
+        try:
+            # The Dark textures option was removed: clear any overlay left
+            # by an older version, then re-apply the user's manual mods.
+            disable_dark_textures()
+            apply_custom_mods()
+        except Exception as exc:  # noqa: BLE001
+            subprocess.run(
+                ["notify-send", "Helix", f"Textures not applied: {exc}"],
+                check=False,
+            )
+        self._apply_render_scale()
+
+        try:
+            os.makedirs(os.path.dirname(LOG), exist_ok=True)
+            logf = open(LOG, "a")
+            self._launch_proc = subprocess.Popen(
+                [LAUNCH], stdout=logf, stderr=subprocess.STDOUT, start_new_session=True
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._launching = False
+            self._release_lock()
+            self.spinner.stop()
+            self.spinner.hide()
+            self._hide_loading_splash()
+            self.show_error(f"Could not launch Helix:\n{exc}")
+            self._restore_button()
+            self.update_status()
+            return
+
+        self._start_watcher()
+        self._start_watchdog()
+        self._attempts = 0
+        self._miss_count = 0
+        GLib.timeout_add(1000, self._poll_window)
+
+    def _poll_window(self):
+        self._attempts += 1
+        # Sober exposes a single top-level client window on this build, and
+        # some versions add a separate RobloxPlayer window later. Accept
+        # either: waiting only for "RobloxPlayer" left the launcher stuck in
+        # "Launching..." forever, so the loading screen never appeared.
+        wid = self._find_window()
+        if wid:
+            # The client window is up: make sure a watcher/watchdog is active
+            # even if an older session's helper was just finishing.
+            self._start_watcher()
+            self._start_watchdog()
+            # The splash is already on screen (shown when Launch was pressed).
+            # Start its countdown now that the client window really exists.
+            self._attach_loading_splash(wid)
+            self._resize_client(
+                wid,
+                on_done=lambda: (
+                    self._rename_window(wid),
+                    self._on_client_ready(),
+                    self._attach_loading_splash(wid),
+                    self._start_fps_overlay(wid),
+                ),
+            )
+            return False
+
+        # Keep the status line alive every 5 s while the client starts.
+        if self._attempts % 5 == 0:
+            self.status.set_markup(
+                f"<small>Starting Helix\u2026 {self._attempts}s \u2014 waiting "
+                "for the Roblox window</small>"
+            )
+
+        # Only give up when the client really is gone: the process we started
+        # has exited AND the flatpak instance is not running. On this slow PC
+        # the client can take 30+ s to appear, so a single early check is not
+        # enough (that caused a false "did not open a window" error).
+        running = self._client_running()
+        proc = getattr(self, "_launch_proc", None)
+        if running or (proc is not None and proc.poll() is None):
+            self._miss_count = 0
+        else:
+            self._miss_count += 1
+
+        if self._attempts >= 12 and self._miss_count >= 3:
+            self._launching = False
+            self._release_lock()
+            self.spinner.stop()
+            self.spinner.hide()
+            self._hide_loading_splash()
+            self._restore_button()
+            self.update_status()
+            self.show_error(
+                "Helix did not open a window.\n\n"
+                f"Log: {LOG}\n\n"
+                "Try: flatpak kill org.vinegarhq.Sober, then Launch again."
+            )
+            return False
+
+        if self._attempts >= 180:
+            self._launching = False
+            self._release_lock()
+            self.spinner.stop()
+            self.spinner.hide()
+            self._hide_loading_splash()
+            if not (self._client_running() or self._find_window()):
+                self._restore_button()
+                self.update_status()
+            return False
+        return True
+
+    def open_logs(self, *_args):
+        target = LOG if os.path.exists(LOG) else os.path.dirname(LOG)
+        subprocess.Popen(
+            ["xdg-open", target],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    def open_credits(self, *_args):
+        """Show who made Helix and the projects it builds on."""
+        dlg = Gtk.Dialog(title="Credits", transient_for=self.win, modal=True)
+        dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+        dlg.set_default_size(430, 420)
+        dlg.set_resizable(False)
+        dlg.get_style_context().add_class("helix-dialog")
+        self._enable_rgba(dlg)
+
+        dlg_header = Gtk.HeaderBar()
+        dlg_header.set_show_close_button(False)
+        dlg_header.set_title("Credits")
+        dlg_header.get_style_context().add_class("helix-header")
+        dlg.set_titlebar(dlg_header)
+
+        area = dlg.get_content_area()
+        area.set_border_width(0)
+        area.set_spacing(0)
+
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        inner.set_border_width(20)
+        area.pack_start(inner, True, True, 0)
+
+        title = Gtk.Label()
+        title.set_markup("<big><b>Helix</b></big>")
+        inner.pack_start(title, False, False, 0)
+
+        sub = Gtk.Label()
+        sub.set_markup(
+            "<small>A lightweight Roblox launcher for low-end Linux "
+            "devices.</small>"
+        )
+        sub.set_line_wrap(True)
+        sub.set_justify(Gtk.Justification.CENTER)
+        inner.pack_start(sub, False, False, 0)
+
+        inner.pack_start(Gtk.Separator(), False, False, 4)
+
+        for name, role in CREDITS:
+            row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            name_lbl = Gtk.Label()
+            name_lbl.set_markup(
+                f"<b>{GLib.markup_escape_text(name)}</b>"
+            )
+            name_lbl.set_xalign(0)
+            role_lbl = Gtk.Label()
+            role_lbl.set_markup(
+                f"<small>{GLib.markup_escape_text(role)}</small>"
+            )
+            role_lbl.set_xalign(0)
+            role_lbl.set_line_wrap(True)
+            row.pack_start(name_lbl, False, False, 0)
+            row.pack_start(role_lbl, False, False, 0)
+            inner.pack_start(row, False, False, 0)
+
+        dlg.show_all()
+        dlg.run()
+        dlg.destroy()
+
+    def _choose_folder(self, parent, title):
+        """Open the file manager's folder chooser and return the path."""
+        chooser = Gtk.FileChooserDialog(
+            title=title,
+            parent=parent,
+            action=Gtk.FileChooserAction.SELECT_FOLDER,
+        )
+        chooser.add_buttons(
+            "Cancel", Gtk.ResponseType.CANCEL,
+            "Select", Gtk.ResponseType.OK,
+        )
+        chooser.set_default_size(640, 480)
+        response = chooser.run()
+        path = chooser.get_filename() if response == Gtk.ResponseType.OK else None
+        chooser.destroy()
+        return path
+
+    def reinstall_roblox(self, parent):
+        """Delete the downloaded client so Sober fetches it again."""
+        if self._client_running() or self._find_window():
+            self.show_error("Close Roblox before re-installing it.")
+            return
+        md = Gtk.MessageDialog(
+            transient_for=parent,
+            modal=True,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.NONE,
+            text="Re-install Roblox?",
+        )
+        md.format_secondary_text(
+            "This deletes the downloaded Roblox client files. Sober will "
+            "download them again the next time you launch it. Your account "
+            "login and Helix settings are kept. An internet connection is "
+            "required."
+        )
+        md.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        md.add_button("Re-install", Gtk.ResponseType.OK)
+        response = md.run()
+        md.destroy()
+        if response != Gtk.ResponseType.OK:
+            return
+
+        def worker():
+            try:
+                shutil.rmtree(os.path.dirname(ROBLOX_PKG))
+                msg = (
+                    "Roblox client removed \u2014 it will re-download on the "
+                    "next launch."
+                )
+            except FileNotFoundError:
+                msg = "Roblox will download on the next launch."
+            except Exception as exc:  # noqa: BLE001
+                msg = f"Could not re-install Roblox: {exc}"
+            GLib.idle_add(
+                lambda: (
+                    subprocess.run(["notify-send", "Helix", msg], check=False),
+                    False,
+                )[1]
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_url(self, url):
+        """Open an http(s) page in the user's browser."""
+        if not url or not url.startswith(("http://", "https://")):
+            return
+        try:
+            subprocess.Popen(
+                ["xdg-open", url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.show_error(f"Could not open the link:\n{exc}")
+
+    def open_mod_finder(self, parent, on_installed=None):
+        """Search GitHub for Roblox mods and install them from this UI."""
+        dlg = Gtk.Dialog(title="Find mods", transient_for=parent, modal=False)
+        dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+        dlg.set_default_size(560, 560)
+        dlg.get_style_context().add_class("helix-dialog")
+        self._enable_rgba(dlg)
+
+        header = Gtk.HeaderBar()
+        header.set_show_close_button(False)
+        header.set_title("Find mods")
+        header.get_style_context().add_class("helix-header")
+        dlg.set_titlebar(header)
+
+        area = dlg.get_content_area()
+        area.set_border_width(12)
+        area.set_spacing(8)
+
+        search_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        entry = Gtk.Entry()
+        entry.set_placeholder_text(
+            "Search mods (e.g. shaders, crosshair, aim trainer)"
+        )
+        entry.set_hexpand(True)
+        search_btn = Gtk.Button(label="Search")
+        search_row.pack_start(entry, True, True, 0)
+        search_row.pack_start(search_btn, False, False, 0)
+        area.pack_start(search_row, False, False, 0)
+
+        status = Gtk.Label()
+        status.set_xalign(0)
+        status.set_markup(
+            "<small>Search GitHub, install from a link, or open a site "
+            "search.</small>"
+        )
+        area.pack_start(status, False, False, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(220)
+        results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        scroll.add(results_box)
+        area.pack_start(scroll, True, True, 0)
+
+        sites_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        site_labels = {
+            "github.com": "GitHub",
+            "wearedevs.net": "WeAreDevs",
+            "gamebanana.com": "GameBanana",
+            "robloxden.com": "Roblox Den",
+        }
+        for site in MOD_SITES:
+            btn = Gtk.Button(label=site_labels[site])
+            btn.connect(
+                "clicked",
+                lambda _b, s=site: self._open_url(
+                    site_mod_search_url(
+                        s, entry.get_text().strip() or "roblox"
+                    )
+                ),
+            )
+            sites_row.pack_start(btn, True, True, 0)
+        area.pack_start(sites_row, False, False, 0)
+
+        install_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        url_btn = Gtk.Button(label="Install from URL\u2026")
+        file_btn = Gtk.Button(label="Install from file\u2026")
+        install_row.pack_start(url_btn, True, True, 0)
+        install_row.pack_start(file_btn, True, True, 0)
+        area.pack_start(install_row, False, False, 0)
+
+        warn = Gtk.Label()
+        warn.set_markup(
+            "<small>Helix downloads only texture files (.dds/.tex/.ktx/"
+            "images) from an archive and never runs anything from it. "
+            "Backups are kept. Only use sources you trust.</small>"
+        )
+        warn.set_xalign(0)
+        warn.set_line_wrap(True)
+        warn.set_max_width_chars(60)
+        area.pack_start(warn, False, False, 0)
+
+        def clear():
+            for child in results_box.get_children():
+                child.destroy()
+
+        def add_result(title_markup, desc, url, install=None):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            title = Gtk.Label()
+            title.set_markup(title_markup)
+            title.set_xalign(0)
+            title.set_line_wrap(True)
+            title.set_max_width_chars(42)
+            open_btn = Gtk.Button(label="Open")
+            open_btn.connect("clicked", lambda *_: self._open_url(url))
+            row.pack_start(title, True, True, 0)
+            row.pack_end(open_btn, False, False, 0)
+            if install is not None:
+                install_btn = Gtk.Button(label="Install")
+                install_btn.connect("clicked", lambda *_: install())
+                row.pack_end(install_btn, False, False, 0)
+            if desc:
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                box.pack_start(row, False, False, 0)
+                desc_lbl = Gtk.Label()
+                desc_lbl.set_markup(
+                    f"<small>{GLib.markup_escape_text(desc)}</small>"
+                )
+                desc_lbl.set_xalign(0)
+                desc_lbl.set_line_wrap(True)
+                desc_lbl.set_max_width_chars(52)
+                box.pack_start(desc_lbl, False, False, 0)
+                results_box.pack_start(box, False, False, 0)
+            else:
+                results_box.pack_start(row, False, False, 0)
+
+        def show_results(repos, error):
+            clear()
+            if error:
+                status.set_markup(
+                    "<small>GitHub search failed: "
+                    f"{GLib.markup_escape_text(error)}</small>"
+                )
+            elif not repos:
+                status.set_markup(
+                    "<small>No GitHub results. Try another word or a site "
+                    "search.</small>"
+                )
+            else:
+                status.set_markup(
+                    f"<small>GitHub: <b>{len(repos)}</b> results \u2014 "
+                    "Install downloads the repo's default branch.</small>"
+                )
+            for repo in repos:
+                title = (
+                    f"<b>{GLib.markup_escape_text(repo['name'])}</b>"
+                    f"  <span foreground='#00E5FF'>\u2605 {repo['stars']}</span>"
+                )
+                add_result(
+                    title,
+                    repo["description"],
+                    repo["url"],
+                    install=lambda r=repo: self._install_mod_source(
+                        dlg, status, on_installed, r["name"],
+                        url=github_archive_url(r),
+                    ),
+                )
+            results_box.show_all()
+            return False
+
+        def do_search(*_a):
+            query = entry.get_text().strip()
+            status.set_markup("<small>Searching GitHub\u2026</small>")
+            clear()
+            results_box.show_all()
+
+            def worker():
+                try:
+                    repos = fetch_github_repos(query)
+                    err = None
+                except Exception as exc:  # noqa: BLE001
+                    repos, err = [], str(exc)
+                GLib.idle_add(show_results, repos, err)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def install_url(*_a):
+            d = Gtk.Dialog(
+                title="Install mod from URL", transient_for=dlg, modal=True
+            )
+            d.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            d.add_button("Download", Gtk.ResponseType.OK)
+            d.set_default_size(460, 120)
+            box = d.get_content_area()
+            box.set_border_width(12)
+            box.set_spacing(8)
+            lbl = Gtk.Label(label="Direct link to a mod archive (.zip):")
+            lbl.set_xalign(0)
+            ent = Gtk.Entry()
+            ent.set_placeholder_text("https://\u2026/mod.zip")
+            ent.set_hexpand(True)
+            box.pack_start(lbl, False, False, 0)
+            box.pack_start(ent, False, False, 0)
+            d.show_all()
+            resp = d.run()
+            url = ent.get_text().strip()
+            d.destroy()
+            if resp == Gtk.ResponseType.OK and url:
+                self._install_mod_source(
+                    dlg, status, on_installed, url, url=url
+                )
+
+        def install_file(*_a):
+            chooser = Gtk.FileChooserDialog(
+                title="Select a mod archive",
+                parent=dlg,
+                action=Gtk.FileChooserAction.OPEN,
+            )
+            chooser.add_buttons(
+                "Cancel", Gtk.ResponseType.CANCEL,
+                "Install", Gtk.ResponseType.OK,
+            )
+            filt = Gtk.FileFilter()
+            filt.set_name("Mod archives (*.zip)")
+            filt.add_pattern("*.zip")
+            chooser.add_filter(filt)
+            resp = chooser.run()
+            path = chooser.get_filename()
+            chooser.destroy()
+            if resp == Gtk.ResponseType.OK and path:
+                self._install_mod_source(
+                    dlg, status, on_installed, os.path.basename(path),
+                    archive=path,
+                )
+
+        search_btn.connect("clicked", do_search)
+        entry.connect("activate", do_search)
+        url_btn.connect("clicked", install_url)
+        file_btn.connect("clicked", install_file)
+        dlg.show_all()
+        dlg.run()
+        dlg.destroy()
+
+    @staticmethod
+    def _set_status(label, text):
+        try:
+            label.set_markup(
+                f"<small>{GLib.markup_escape_text(text)}</small>"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _install_mod_source(self, parent, status, on_installed, source_name,
+                            url=None, archive=None):
+        """Download/extract in a thread, then confirm before applying."""
+        def worker():
+            tmpdir = tempfile.mkdtemp(prefix="helix-mod-")
+            try:
+                local = archive
+                if local is None:
+                    local = os.path.join(tmpdir, "mod.zip")
+                    GLib.idle_add(
+                        self._set_status, status,
+                        f"Downloading {source_name}\u2026",
+                    )
+                    download_file(url, local)
+                GLib.idle_add(self._set_status, status, "Extracting\u2026")
+                files_dir = os.path.join(tmpdir, "files")
+                safe_extract_zip(local, files_dir)
+                found = detect_mod_root(files_dir)
+                GLib.idle_add(
+                    self._confirm_mod_install, parent, status, on_installed,
+                    source_name, tmpdir, found,
+                )
+            except Exception as exc:  # noqa: BLE001
+                shutil.rmtree(tmpdir, ignore_errors=True)
+                GLib.idle_add(
+                    self._set_status, status, f"Install failed: {exc}"
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _confirm_mod_install(self, parent, status, on_installed, source_name,
+                             tmpdir, found):
+        try:
+            if not found:
+                self._set_status(
+                    status, "No texture files were found in that mod."
+                )
+                return False
+            kind, path, count = found
+            what = "texture pack" if kind == "textures" else "skybox"
+            md = Gtk.MessageDialog(
+                transient_for=parent,
+                modal=True,
+                message_type=Gtk.MessageType.QUESTION,
+                buttons=Gtk.ButtonsType.NONE,
+                text=f"Install {source_name}?",
+            )
+            md.format_secondary_text(
+                f"Detected: {what} with {count} texture files.\n\n"
+                "Helix backs up the files it replaces. Only install mods "
+                "from sources you trust."
+            )
+            md.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            md.add_button(f"Install {what}", Gtk.ResponseType.OK)
+            resp = md.run()
+            md.destroy()
+            if resp != Gtk.ResponseType.OK:
+                return False
+            try:
+                apply_custom_mod(kind, path)
+            except Exception as exc:  # noqa: BLE001
+                self._set_status(status, f"Install failed: {exc}")
+                return False
+            self._set_status(status, f"Installed {what}.")
+            if on_installed:
+                try:
+                    on_installed()
+                except Exception:  # noqa: BLE001
+                    pass
+            subprocess.run(
+                ["notify-send", "Helix", f"{what.capitalize()} installed"],
+                check=False,
+            )
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        return False
+
+    def open_settings(self, *_args):
+        dlg = Gtk.Dialog(title="Helix settings", transient_for=self.win, modal=True)
+        apply_btn = dlg.add_button("Apply", Gtk.ResponseType.OK)
+        apply_btn.get_style_context().add_class("suggested-action")
+        dlg.set_default_size(474, 347)
+        dlg.set_resizable(True)
+        dlg.get_style_context().add_class("helix-dialog")
+        self._enable_rgba(dlg)
+
+        dlg_header = Gtk.HeaderBar()
+        dlg_header.set_show_close_button(False)
+        dlg_header.set_title("Settings")
+        dlg_header.get_style_context().add_class("helix-header")
+        dlg.set_titlebar(dlg_header)
+
+        # Back arrow at the top left replaces the Cancel button.
+        back = Gtk.Button()
+        back.set_tooltip_text("Back")
+        back.set_relief(Gtk.ReliefStyle.NONE)
+        back.get_style_context().add_class("helix-gear")
+        try:
+            back.set_image(
+                Gtk.Image.new_from_icon_name(
+                    "go-previous-symbolic", Gtk.IconSize.BUTTON
+                )
+            )
+        except Exception:
+            back.set_label("\u2190")
+        back.connect("clicked", lambda *_: dlg.response(Gtk.ResponseType.CANCEL))
+        dlg_header.pack_start(back)
+
+        area = dlg.get_content_area()
+        area.set_border_width(0)
+        area.set_spacing(0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.ALWAYS)
+        scroll.set_overlay_scrolling(False)
+        scroll.set_min_content_width(380)
+        scroll.set_min_content_height(180)
+        scroll.set_propagate_natural_height(True)
+        area.pack_start(scroll, True, True, 0)
+
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        inner.set_border_width(14)
+        scroll.add(inner)
+
+        def toggle_row(text, active):
+            """A label + compact cubic switch (replaces a checkbox)."""
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            lbl = Gtk.Label(label=text)
+            lbl.set_xalign(0)
+            sw = Gtk.Switch()
+            sw.set_active(active)
+            sw.set_valign(Gtk.Align.CENTER)
+            sw.set_halign(Gtk.Align.END)
+            row.pack_start(lbl, True, True, 0)
+            row.pack_end(sw, False, False, 0)
+            return row, sw
+
+        intro = Gtk.Label(label="Choose a graphics / performance profile:")
+        intro.set_xalign(0)
+        inner.pack_start(intro, False, False, 4)
+
+        buttons = []
+        first = None
+        for key in ("performance", "balanced", "quality"):
+            rb = Gtk.RadioButton.new_with_label_from_widget(first, PROFILE_LABELS[key])
+            if first is None:
+                first = rb
+            rb.profile_key = key
+            rb.set_active(key == self.profile)
+            buttons.append(rb)
+            inner.pack_start(rb, False, False, 0)
+
+        reset_rb = Gtk.RadioButton.new_with_label_from_widget(
+            first, "Reset to stock settings"
+        )
+        reset_rb.profile_key = "reset"
+        buttons.append(reset_rb)
+        inner.pack_start(reset_rb, False, False, 6)
+
+        inner.pack_start(Gtk.Separator(), False, False, 6)
+
+        soft_mb, hard_mb = load_ram_settings()
+        ram_on = load_ram_limit()
+
+        ram_title = Gtk.Label()
+        ram_title.set_markup("<b>Memory limit (RAM)</b>")
+        ram_title.set_xalign(0)
+        inner.pack_start(ram_title, False, False, 2)
+
+        ram_hint = Gtk.Label()
+        ram_hint.set_markup(
+            "<small>Off by default. Turn on to cap the client at the slider "
+            "value \u2014 this stops Roblox from swapping the whole PC on a "
+            "4 GB machine. Applies on next launch.</small>"
+        )
+        ram_hint.set_xalign(0)
+        ram_hint.set_line_wrap(True)
+        ram_hint.set_max_width_chars(46)
+        inner.pack_start(ram_hint, False, False, 0)
+
+        ram_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        ram_label = Gtk.Label(label="Limit Roblox memory")
+        ram_label.set_xalign(0)
+        ram_row.pack_start(ram_label, True, True, 0)
+        ram_toggle = Gtk.Switch()
+        ram_toggle.set_active(ram_on)
+        ram_toggle.set_halign(Gtk.Align.END)
+        ram_toggle.set_valign(Gtk.Align.CENTER)
+        ram_row.pack_end(ram_toggle, False, False, 0)
+        inner.pack_start(ram_row, False, False, 2)
+
+        scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, 1500, 3000, 1
+        )
+        scale.set_value(soft_mb)
+        scale.set_digits(0)
+        scale.set_draw_value(False)
+        scale.set_hexpand(True)
+        scale.set_increments(100, 500)
+        for mb, txt in ((1500, "1.5"), (2000, "2"), (2500, "2.5"), (3000, "3")):
+            scale.add_mark(mb, Gtk.PositionType.BOTTOM, txt)
+        inner.pack_start(scale, False, False, 0)
+
+        ram_value = Gtk.Label()
+        ram_value.set_xalign(0)
+        inner.pack_start(ram_value, False, False, 0)
+
+        def chosen_soft():
+            mb = int(round(scale.get_value()))
+            return max(1500, min(3000, mb))
+
+        def refresh_ram(*_a):
+            on = ram_toggle.get_active()
+            scale.set_sensitive(on)
+            if not on:
+                ram_value.set_markup(
+                    "<small><b>Off</b> \u2014 no memory cap</small>"
+                )
+            else:
+                mb = chosen_soft()
+                hard = min(mb + 600, 3300)
+                ram_value.set_markup(
+                    f"<small>Limit: <b>{mb / 1000:.1f} GB</b> soft / "
+                    f"{hard / 1000:.1f} GB hard</small>"
+                )
+
+        scale.connect("value-changed", refresh_ram)
+        ram_toggle.connect("notify::active", refresh_ram)
+        refresh_ram()
+
+        inner.pack_start(Gtk.Separator(), False, False, 6)
+
+        wa = self._maximized_geometry()
+        native_w, native_h = wa[2], wa[3]
+        scale_pct = load_render_scale()
+
+        scale_title = Gtk.Label()
+        scale_title.set_markup("<b>Resolution scale</b>")
+        scale_title.set_xalign(0)
+        inner.pack_start(scale_title, False, False, 2)
+
+        scale_hint = Gtk.Label()
+        scale_hint.set_markup(
+            "<small>Renders the game at a percentage of the window and "
+            "upscales it. The window stays maximized. Lower = much higher "
+            "FPS but blurrier. Applies on next launch.</small>"
+        )
+        scale_hint.set_xalign(0)
+        scale_hint.set_line_wrap(True)
+        scale_hint.set_max_width_chars(46)
+        inner.pack_start(scale_hint, False, False, 0)
+
+        scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, 25, 100, 1
+        )
+        scale.set_value(scale_pct)
+        scale.set_digits(0)
+        scale.set_draw_value(False)
+        scale.set_hexpand(True)
+        scale.set_increments(5, 25)
+        for pct, txt in ((25, "25%"), (45, "45%"), (50, "50%"),
+                         (75, "75%"), (100, "100%")):
+            scale.add_mark(pct, Gtk.PositionType.BOTTOM, txt)
+        inner.pack_start(scale, False, False, 0)
+
+        scale_value = Gtk.Label()
+        scale_value.set_xalign(0)
+        inner.pack_start(scale_value, False, False, 0)
+
+        def refresh_scale(*_a):
+            pct = int(round(scale.get_value()))
+            rw = max(2, int(round(native_w * pct / 100.0 / 2.0) * 2))
+            rh = max(2, int(round(native_h * pct / 100.0)))
+            kp = render_kilo_pixels(pct, native_w, native_h)
+            scale_value.set_markup(
+                f"<small><b>{pct}%</b> \u2014 renders ~{rw}\u00d7{rh} "
+                f"({kp} kP), upscaled to {native_w}\u00d7{native_h}</small>"
+            )
+
+        scale.connect("value-changed", refresh_scale)
+        refresh_scale()
+
+        presets = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        preset_lbl = Gtk.Label(label="Presets:")
+        preset_lbl.set_xalign(0)
+        presets.pack_start(preset_lbl, False, False, 0)
+        for pct in (25, 45, 50, 75, 100):
+            preset_btn = Gtk.Button(label=f"{pct}%")
+            preset_btn.connect(
+                "clicked", lambda _b, p=pct: scale.set_value(p)
+            )
+            presets.pack_start(preset_btn, True, True, 0)
+        inner.pack_start(presets, False, False, 2)
+
+        inner.pack_start(Gtk.Separator(), False, False, 6)
+
+        opt_title = Gtk.Label()
+        opt_title.set_markup("<b>Optimization</b>")
+        opt_title.set_xalign(0)
+        inner.pack_start(opt_title, False, False, 2)
+
+        opt_hint = Gtk.Label()
+        opt_hint.set_markup(
+            "<small>Extra performance switches. Applies on next launch.</small>"
+        )
+        opt_hint.set_xalign(0)
+        opt_hint.set_line_wrap(True)
+        opt_hint.set_max_width_chars(46)
+        inner.pack_start(opt_hint, False, False, 0)
+
+        # Vsync is off by default for the highest FPS.
+        vsync_row, vsync_sw = toggle_row("VSync", load_opt("vsync", 0))
+        inner.pack_start(vsync_row, False, False, 0)
+
+        vsync_hint = Gtk.Label()
+        vsync_hint.set_markup(
+            "<small>Off (default) = uncapped FPS. On = smoother image and a "
+            "more responsive desktop on very old GPUs.</small>"
+        )
+        vsync_hint.set_xalign(0)
+        vsync_hint.set_line_wrap(True)
+        vsync_hint.set_max_width_chars(46)
+        inner.pack_start(vsync_hint, False, False, 2)
+
+        gl_row, gl_sw = toggle_row(
+            "Threaded OpenGL", load_opt("threaded_gl", 1)
+        )
+        inner.pack_start(gl_row, False, False, 0)
+
+        cache_row, cache_sw = toggle_row(
+            "Shader cache (faster starts)", load_opt("shader_cache", 1)
+        )
+        inner.pack_start(cache_row, False, False, 0)
+
+        arena_row, arena_sw = toggle_row(
+            "Memory arena cap (less RAM)", load_opt("arena_cap", 1)
+        )
+        inner.pack_start(arena_row, False, False, 0)
+
+        fpsov_row, fpsov_sw = toggle_row(
+            "Helix FPS overlay", load_opt("fps_overlay", 0)
+        )
+        inner.pack_start(fpsov_row, False, False, 0)
+
+        fpsov_hint = Gtk.Label()
+        fpsov_hint.set_markup(
+            "<small>A small click-through badge over the game showing the "
+            "measured FPS. Applies on next launch.</small>"
+        )
+        fpsov_hint.set_xalign(0)
+        fpsov_hint.set_line_wrap(True)
+        fpsov_hint.set_max_width_chars(46)
+        inner.pack_start(fpsov_hint, False, False, 2)
+
+        inner.pack_start(Gtk.Separator(), False, False, 6)
+
+        mods_title = Gtk.Label()
+        mods_title.set_markup("<b>Mods</b>")
+        mods_title.set_xalign(0)
+        inner.pack_start(mods_title, False, False, 2)
+
+        mods_hint = Gtk.Label()
+        mods_hint.set_markup(
+            "<small>Manual texture and skybox mods. Pick a folder in the file "
+            "manager; Helix copies it into Sober's overlay. Mods are "
+            "re-applied on every launch.</small>"
+        )
+        mods_hint.set_xalign(0)
+        mods_hint.set_line_wrap(True)
+        mods_hint.set_max_width_chars(46)
+        inner.pack_start(mods_hint, False, False, 0)
+
+        mods_warn = Gtk.Label()
+        mods_warn.set_markup(
+            "<small><b>Warning:</b> keep a backup of your original textures. "
+            "Helix saves the files it replaces in "
+            "~/.local/share/helix/mods/backup, but keep your own copy "
+            "too.</small>"
+        )
+        mods_warn.set_xalign(0)
+        mods_warn.set_line_wrap(True)
+        mods_warn.set_max_width_chars(46)
+        mods_warn.get_style_context().add_class("helix-status")
+        inner.pack_start(mods_warn, False, False, 2)
+
+        backup_lbl = Gtk.Label()
+        backup_lbl.set_xalign(0)
+
+        def refresh_backups():
+            files, total = mods_backup_stats()
+            backup_lbl.set_markup(
+                f"<small>Saved backups: <b>{files}</b> files \u00b7 "
+                f"{total / 1048576:.1f} MB</small>"
+            )
+
+        refresh_backups()
+
+        def mod_row(kind):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            lbl = Gtk.Label(label=MODS_LABELS[kind])
+            lbl.set_xalign(0)
+            status = Gtk.Label()
+            status.set_xalign(0)
+            apply_btn = Gtk.Button(label="Apply\u2026")
+            remove_btn = Gtk.Button(label="Remove")
+
+            def refresh():
+                entry = _read_mods_state().get(kind)
+                if entry:
+                    status.set_markup(
+                        "<small>Applied: <b>"
+                        + GLib.markup_escape_text(entry.get("name", ""))
+                        + "</b></small>"
+                    )
+                else:
+                    status.set_markup("<small>Not applied</small>")
+                remove_btn.set_sensitive(bool(entry))
+
+            def on_apply(*_a):
+                path = self._choose_folder(
+                    dlg, f"Select {MODS_LABELS[kind].lower()} folder"
+                )
+                if not path:
+                    return
+                try:
+                    apply_custom_mod(kind, path)
+                except Exception as exc:  # noqa: BLE001
+                    self.show_error(
+                        f"Could not apply {MODS_LABELS[kind].lower()}:\n{exc}"
+                    )
+                    return
+                refresh()
+                refresh_backups()
+                self._dark_restart_hint()
+
+            def on_remove(*_a):
+                try:
+                    remove_custom_mod(kind)
+                    # Re-assert the other mod, if any.
+                    apply_custom_mods()
+                except Exception as exc:  # noqa: BLE001
+                    self.show_error(
+                        f"Could not remove {MODS_LABELS[kind].lower()}:\n{exc}"
+                    )
+                    return
+                refresh()
+                refresh_backups()
+                self._dark_restart_hint()
+
+            apply_btn.connect("clicked", on_apply)
+            remove_btn.connect("clicked", on_remove)
+            head.pack_start(lbl, True, True, 0)
+            head.pack_end(remove_btn, False, False, 0)
+            head.pack_end(apply_btn, False, False, 0)
+            box.pack_start(head, False, False, 0)
+            box.pack_start(status, False, False, 0)
+            refresh()
+            return box, refresh
+
+        tex_box, tex_refresh = mod_row("textures")
+        sky_box, sky_refresh = mod_row("skybox")
+        inner.pack_start(tex_box, False, False, 4)
+        inner.pack_start(sky_box, False, False, 4)
+        inner.pack_start(backup_lbl, False, False, 0)
+
+        manage_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        open_mods = Gtk.Button(label="Open mods folder")
+        reset_mods = Gtk.Button(label="Reset all mods")
+        reset_mods.set_tooltip_text(
+            "Remove both mods and restore every backed-up original texture"
+        )
+
+        def on_open_mods(*_a):
+            try:
+                os.makedirs(MODS_ROOT, exist_ok=True)
+                subprocess.Popen(
+                    ["xdg-open", MODS_ROOT],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.show_error(f"Could not open the mods folder:\n{exc}")
+
+        def on_reset_mods(*_a):
+            try:
+                reset_all_mods()
+            except Exception as exc:  # noqa: BLE001
+                self.show_error(f"Could not reset the mods:\n{exc}")
+                return
+            tex_refresh()
+            sky_refresh()
+            refresh_backups()
+            self._dark_restart_hint()
+
+        open_mods.connect("clicked", on_open_mods)
+        reset_mods.connect("clicked", on_reset_mods)
+        manage_row.pack_start(open_mods, True, True, 0)
+        manage_row.pack_start(reset_mods, True, True, 0)
+        inner.pack_start(manage_row, False, False, 2)
+
+        find_btn = Gtk.Button(label="Find mods\u2026")
+        find_btn.set_tooltip_text(
+            "Search GitHub and open Roblox mod site searches in the browser"
+        )
+        find_btn.connect(
+            "clicked",
+            lambda *_: self.open_mod_finder(
+                dlg,
+                on_installed=lambda: (
+                    tex_refresh(), sky_refresh(), refresh_backups()
+                ),
+            ),
+        )
+        inner.pack_start(find_btn, False, False, 2)
+
+        inner.pack_start(Gtk.Separator(), False, False, 6)
+
+        recover_row, recover_cb = toggle_row(
+            "Freeze recovery", load_auto_recover()
+        )
+        inner.pack_start(recover_row, False, False, 2)
+
+        recover_hint = Gtk.Label()
+        recover_hint.set_markup(
+            "<small>Watches for memory thrash and a stuck client. If Roblox "
+            "freezes, Helix restarts it automatically. Recommended on "
+            "low-RAM PCs.</small>"
+        )
+        recover_hint.set_xalign(0)
+        recover_hint.set_line_wrap(True)
+        recover_hint.set_max_width_chars(46)
+        inner.pack_start(recover_hint, False, False, 0)
+
+        inner.pack_start(Gtk.Separator(), False, False, 6)
+
+        adv_title = Gtk.Label()
+        adv_title.set_markup("<b>Advanced and Experimental</b>")
+        adv_title.set_xalign(0)
+        inner.pack_start(adv_title, False, False, 2)
+
+        adv_hint = Gtk.Label()
+        adv_hint.set_markup(
+            "<small>These actions change the installed client. Use with "
+            "care.</small>"
+        )
+        adv_hint.set_xalign(0)
+        adv_hint.set_line_wrap(True)
+        adv_hint.set_max_width_chars(46)
+        inner.pack_start(adv_hint, False, False, 0)
+
+        reinstall_btn = Gtk.Button(label="Re-install Roblox")
+        reinstall_btn.set_tooltip_text(
+            "Delete the downloaded Roblox client files so Sober downloads "
+            "them again"
+        )
+        reinstall_btn.get_style_context().add_class("destructive-action")
+        reinstall_btn.connect("clicked", lambda *_: self.reinstall_roblox(dlg))
+        inner.pack_start(reinstall_btn, False, False, 2)
+
+        dlg.get_style_context().add_class("helix-dialog")
+        dlg.show_all()
+
+        # Start at the top of the settings list instead of wherever focus
+        # lands (the RAM scale otherwise scrolls itself into view).
+        def _scroll_top():
+            scroll.get_vadjustment().set_value(0)
+            if first is not None:
+                first.grab_focus()
+            return False
+
+        GLib.timeout_add(50, _scroll_top)
+        GLib.timeout_add(300, _scroll_top)
+        response = dlg.run()
+        if response == Gtk.ResponseType.OK:
+            chosen = "balanced"
+            for rb in buttons:
+                if rb.get_active():
+                    chosen = rb.profile_key
+                    break
+            if ram_toggle.get_active():
+                mb = chosen_soft()
+                save_ram(mb, min(mb + 600, 3300), True)
+            else:
+                save_ram(chosen_soft(), min(chosen_soft() + 600, 3300), False)
+            save_render_scale(int(round(scale.get_value())))
+            save_opt("vsync", vsync_sw.get_active())
+            save_opt("threaded_gl", gl_sw.get_active())
+            save_opt("shader_cache", cache_sw.get_active())
+            save_opt("arena_cap", arena_sw.get_active())
+            save_opt("fps_overlay", fpsov_sw.get_active())
+            save_auto_recover(recover_cb.get_active())
+            if not recover_cb.get_active():
+                self._stop_watchdog()
+            elif self._client_pids():
+                self._start_watchdog()
+            try:
+                disable_dark_textures()
+                apply_custom_mods()
+            except Exception as exc:  # noqa: BLE001
+                self.show_error(f"Could not apply textures:\n{exc}")
+            self.apply_profile(chosen)
+            self._apply_render_scale()
+            self.update_status()
+        dlg.destroy()
+
+    def apply_profile(self, key):
+        try:
+            res = subprocess.run(
+                [OPT, key], capture_output=True, text=True, timeout=30
+            )
+            if res.returncode != 0:
+                raise RuntimeError(res.stderr.strip() or f"exit {res.returncode}")
+            self.profile = current_profile()
+            self.update_status()
+            subprocess.run(
+                ["notify-send", "Roblox optimization", f"Profile applied: {key}"],
+                check=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.show_error(f"Could not apply profile:\n{exc}")
+
+    def show_error(self, message):
+        md = Gtk.MessageDialog(
+            transient_for=self.win,
+            modal=True,
+            message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.OK,
+            text=message,
+        )
+        md.run()
+        md.destroy()
+
+
+if __name__ == "__main__":
+    # Headless entry point: clear any old Dark textures overlay, then
+    # re-assert the manual mods, without opening a window.
+    if "--sync-textures" in sys.argv[1:]:
+        disable_dark_textures()
+        apply_custom_mods()
+        sys.exit(0)
+    launcher = Launcher()
+    Gtk.main()

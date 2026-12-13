@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Helix contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+# =============================================================================
+# helix-watch-rename — keep the Roblox client window labelled "Helix".
+#
+# Sober sets its window title to "Sober" and can reset it again while the
+# Android runtime / game is loading. Renaming once from the launcher is not
+# enough, so this watcher runs detached for the whole client session and
+# rewrites the title whenever the client puts "Sober" back.
+#
+# Usage: helix-watch-rename [startup_timeout_seconds]
+# =============================================================================
+import ctypes
+import fcntl
+import os
+import subprocess
+import sys
+import time
+import zipfile
+
+try:  # GdkPixbuf composites the window icon; the watcher works without it.
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf, GLib
+except Exception:  # noqa: BLE001
+    GdkPixbuf = None
+    GLib = None
+
+LOCK = "/tmp/helix.rename.lock"
+HOME = os.path.expanduser("~")
+# Sober shows its own UI under org.vinegarhq.Sober, then the actual game
+# window under rosemary.com.roblox.RobloxPlayer. Both should say "Helix",
+# so match any client window whose class mentions Roblox or Sober.
+CLIENT_MATCH = ("roblox", "sober")
+FLATPAK_APP = "org.vinegarhq.Sober"
+LAUNCHER_CLASS = "helix-launcher"
+TARGET_TITLE = "Helix"
+POLL_SECONDS = 1.0
+DAEMON_IDLE = 2.0
+
+# --- client window icon ------------------------------------------------------
+# The taskbar icon becomes the original Roblox logo (taken from the user's own
+# installed client APK, never shipped in the package) with the Helix logo as a
+# watermark in the corner.
+ICON_PROP = "_NET_WM_ICON"
+ICON_NAME_PROP = "_NET_WM_ICON_NAME"
+ICON_SIZE = 128
+ICON_RETRY = 8.0
+# Cinnamon's grouped window list (the default) shows the application icon
+# from the .desktop file, not _NET_WM_ICON. Helix keeps a user-level override
+# for the client, so point that at the composite icon as well.
+CLIENT_ICON_DIR = os.path.join(
+    HOME, ".local/share/icons/hicolor/256x256/apps"
+)
+CLIENT_ICON_PATH = os.path.join(CLIENT_ICON_DIR, "helix-roblox.png")
+CLIENT_ICON_NAME = "helix-roblox"
+CLIENT_DESKTOP = os.path.join(
+    HOME, ".local/share/applications/org.vinegarhq.Sober.desktop"
+)
+ROBLOX_APK = os.path.join(
+    HOME,
+    ".var/app/org.vinegarhq.Sober/data/sober/packages/x86_64/"
+    "com.roblox.client/base.apk",
+)
+ROBLOX_ICON_ENTRIES = (
+    "res/mipmap-xxxhdpi-v4/ic_launcher.png",
+    "res/mipmap-xxhdpi-v4/ic_launcher.png",
+    "res/mipmap-xhdpi-v4/ic_launcher.png",
+    "res/mipmap-hdpi-v4/ic_launcher.png",
+)
+HELIX_ICON_CANDIDATES = (
+    os.path.join(HOME, ".local/share/icons/hicolor/scalable/apps/helix-launcher.svg"),
+    "/usr/share/icons/hicolor/scalable/apps/helix-launcher.svg",
+)
+SOBER_ICON_CANDIDATES = (
+    os.path.join(
+        HOME,
+        ".local/share/flatpak/exports/share/icons/hicolor/scalable/apps/"
+        "org.vinegarhq.Sober.svg",
+    ),
+    "/usr/share/icons/Mint-Y/apps/256/org.vinegarhq.Sober.png",
+)
+# A client window can disappear for a while during startup (splash closes,
+# then the real UI/game window opens much later) and during a watchdog
+# restart. Keep watching the whole time; only stop once the flatpak has
+# really been gone for a while.
+APP_CHECK_SECONDS = 5.0
+APP_GONE_EXIT = 20.0
+
+_app_check = {"at": 0.0, "alive": True}
+
+
+def app_running_cached():
+    """app_running() with a 5 s cache; flatpak ps is not free on this PC."""
+    now = time.time()
+    if now - _app_check["at"] >= APP_CHECK_SECONDS:
+        _app_check["alive"] = app_running()
+        _app_check["at"] = now
+    return _app_check["alive"]
+
+
+def app_running():
+    """True if the Sober flatpak instance is alive (best-effort)."""
+    try:
+        out = subprocess.run(
+            ["flatpak", "ps", "--columns=application"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+        return FLATPAK_APP in out.split()
+    except Exception:  # noqa: BLE001
+        return True  # assume alive rather than exiting early on a fluke
+
+
+def acquire_lock():
+    """Return an open fd holding the watcher lock, or None if one is active.
+
+    Retries briefly: when a new client is launched just as the previous
+    watcher is exiting, the old watcher may still hold the lock for a moment.
+    """
+    deadline = time.time() + 5
+    while True:
+        try:
+            fd = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+        except OSError:
+            return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            if time.time() >= deadline:
+                return None
+            time.sleep(0.2)
+            continue
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, str(os.getpid()).encode())
+        except OSError:
+            pass
+        return fd
+
+
+def client_windows():
+    """Yield (window_id, title) for every Sober client window."""
+    try:
+        out = subprocess.run(
+            ["wmctrl", "-lx"], capture_output=True, text=True, timeout=5
+        ).stdout
+    except Exception:  # noqa: BLE001
+        return []
+    windows = []
+    for line in out.splitlines():
+        # wmctrl -lx: id, desktop, WM_CLASS, host, title (5 fields).
+        parts = line.split(None, 4)
+        if len(parts) < 3:
+            continue
+        wid, wmclass = parts[0], parts[2]
+        title = parts[4] if len(parts) > 4 else ""
+        # wmctrl prints WM_CLASS as "instance.class". Only the class part
+        # identifies the application; the instance name is chosen by the app
+        # and can collide with unrelated windows.
+        if "." in wmclass:
+            cls = wmclass.split(".", 1)[1].lower()
+        else:
+            cls = wmclass.lower()
+        if LAUNCHER_CLASS in cls:
+            continue
+        if any(k in cls for k in CLIENT_MATCH):
+            windows.append((wid, title))
+    return windows
+
+
+def rename(wid):
+    subprocess.run(["wmctrl", "-i", "-r", wid, "-N", TARGET_TITLE], check=False)
+
+
+def _pixbuf_from_bytes(data):
+    if GdkPixbuf is None:
+        return None
+    try:
+        loader = GdkPixbuf.PixbufLoader()
+        loader.write(data)
+        loader.close()
+        return loader.get_pixbuf()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _load_icon_file(path, size=ICON_SIZE):
+    if GdkPixbuf is None or not path or not os.path.exists(path):
+        return None
+    try:
+        return GdkPixbuf.Pixbuf.new_from_file_at_size(path, size, size)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def roblox_logo():
+    """The original Roblox launcher icon, read from the installed APK.
+
+    It is never shipped in the Helix package: it comes from the user's own
+    Roblox client install.
+    """
+    if not os.path.exists(ROBLOX_APK):
+        return None
+    try:
+        with zipfile.ZipFile(ROBLOX_APK) as z:
+            for name in ROBLOX_ICON_ENTRIES:
+                try:
+                    data = z.read(name)
+                except KeyError:
+                    continue
+                pb = _pixbuf_from_bytes(data)
+                if pb is not None:
+                    return pb
+    except (OSError, zipfile.BadZipFile):
+        pass
+    return None
+
+
+def sober_logo():
+    for path in SOBER_ICON_CANDIDATES:
+        pb = _load_icon_file(path)
+        if pb is not None:
+            return pb
+    return None
+
+
+_x11 = {}
+
+
+def _x11_lib():
+    """Open the X display once; return (lib, dpy) or (None, None)."""
+    if "dpy" in _x11:
+        return _x11.get("lib"), _x11.get("dpy")
+    lib = None
+    dpy = None
+    try:
+        lib = ctypes.CDLL("libX11.so.6")
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        lib.XInternAtom.restype = ctypes.c_ulong
+        lib.XInternAtom.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int
+        ]
+        lib.XGetWindowProperty.restype = ctypes.c_int
+        lib.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.XChangeProperty.restype = ctypes.c_int
+        lib.XChangeProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+        ]
+        lib.XFree.argtypes = [ctypes.c_void_p]
+        lib.XFlush.argtypes = [ctypes.c_void_p]
+        dpy = lib.XOpenDisplay(None)
+    except (OSError, AttributeError):
+        lib = None
+    _x11.update(lib=lib, dpy=dpy)
+    return lib, dpy
+
+
+def _window_id(wid):
+    if isinstance(wid, int):
+        return wid
+    text = str(wid)
+    return int(text, 16 if text.lower().startswith("0x") else 10)
+
+
+def window_icon(wid):
+    """The window's current _NET_WM_ICON as a pixbuf, or None."""
+    if GdkPixbuf is None:
+        return None
+    lib, dpy = _x11_lib()
+    if lib is None or not dpy:
+        return None
+    atom = lib.XInternAtom(dpy, ICON_PROP.encode(), False)
+    cardinal = lib.XInternAtom(dpy, b"CARDINAL", False)
+    actual_type = ctypes.c_ulong()
+    actual_format = ctypes.c_int()
+    nitems = ctypes.c_ulong()
+    bytes_after = ctypes.c_ulong()
+    prop = ctypes.c_void_p()
+    status = lib.XGetWindowProperty(
+        dpy, _window_id(wid), atom, 0, 1 << 20, False, cardinal,
+        ctypes.byref(actual_type), ctypes.byref(actual_format),
+        ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop),
+    )
+    if (
+        status != 0
+        or not prop.value
+        or actual_format.value != 32
+        or not nitems.value
+    ):
+        if prop.value:
+            lib.XFree(prop)
+        return None
+    try:
+        vals = ctypes.cast(prop, ctypes.POINTER(ctypes.c_ulong))
+        data = [int(vals[i]) for i in range(nitems.value)]
+    finally:
+        lib.XFree(prop)
+
+    # Entries are [width, height, ARGB pixels...], repeated for each size.
+    # Prefer the size closest to the icon we are going to write.
+    best = None
+    i = 0
+    while i + 1 < len(data):
+        w, h = data[i], data[i + 1]
+        if w <= 0 or h <= 0:
+            break
+        end = i + 2 + w * h
+        if end > len(data):
+            break
+        if w <= 1024 and h <= 1024:
+            score = abs(max(w, h) - ICON_SIZE)
+            if best is None or score < best[0]:
+                best = (score, w, h, data[i + 2:end])
+        i = end
+    if best is None:
+        return None
+
+    _, w, h, pixels = best
+    rgba = bytearray(w * h * 4)
+    j = 0
+    for v in pixels:
+        rgba[j] = (v >> 16) & 0xFF
+        rgba[j + 1] = (v >> 8) & 0xFF
+        rgba[j + 2] = v & 0xFF
+        rgba[j + 3] = (v >> 24) & 0xFF
+        j += 4
+    try:
+        return GdkPixbuf.Pixbuf.new_from_bytes(
+            GLib.Bytes.new(bytes(rgba)), GdkPixbuf.Colorspace.RGB,
+            True, 8, w, h, w * 4,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def set_window_icon(wid, pb):
+    """Write a pixbuf to the window's _NET_WM_ICON property."""
+    if GdkPixbuf is None:
+        return False
+    lib, dpy = _x11_lib()
+    if lib is None or not dpy:
+        return False
+    w, h = pb.get_width(), pb.get_height()
+    pixels = pb.get_pixels()
+    n = pb.get_n_channels()
+    rs = pb.get_rowstride()
+    vals = [w, h]
+    for y in range(h):
+        row = y * rs
+        for x in range(w):
+            i = row + x * n
+            r, g, b = pixels[i], pixels[i + 1], pixels[i + 2]
+            a = pixels[i + 3] if n == 4 else 255
+            vals.append((a << 24) | (r << 16) | (g << 8) | b)
+    arr = (ctypes.c_ulong * len(vals))(*vals)
+    atom = lib.XInternAtom(dpy, ICON_PROP.encode(), False)
+    cardinal = lib.XInternAtom(dpy, b"CARDINAL", False)
+    lib.XChangeProperty(
+        dpy, _window_id(wid), atom, cardinal, 32, 0,
+        ctypes.cast(arr, ctypes.c_void_p), len(vals),
+    )
+    lib.XFlush(dpy)
+    return True
+
+
+def set_window_icon_name(wid, name):
+    """Set _NET_WM_ICON_NAME / WM_ICON_NAME on the client window.
+
+    Cinnamon's window list resolves this name through the icon theme before
+    falling back to the application icon, and accepts absolute file paths.
+    """
+    lib, dpy = _x11_lib()
+    if lib is None or not dpy:
+        return False
+    data = name.encode("utf-8")
+    buf = (ctypes.c_char * len(data))(*data)
+    win = _window_id(wid)
+    net_atom = lib.XInternAtom(dpy, ICON_NAME_PROP.encode(), False)
+    utf8 = lib.XInternAtom(dpy, b"UTF8_STRING", False)
+    lib.XChangeProperty(
+        dpy, win, net_atom, utf8, 8, 0, ctypes.cast(buf, ctypes.c_void_p),
+        len(data),
+    )
+    legacy_atom = lib.XInternAtom(dpy, b"WM_ICON_NAME", False)
+    string = lib.XInternAtom(dpy, b"STRING", False)
+    lib.XChangeProperty(
+        dpy, win, legacy_atom, string, 8, 0, ctypes.cast(buf, ctypes.c_void_p),
+        len(data),
+    )
+    lib.XFlush(dpy)
+    return True
+
+
+def _square(pb, size):
+    """Scale a pixbuf onto a transparent square canvas."""
+    if pb.get_width() == size and pb.get_height() == size:
+        return pb
+    scale = min(size / pb.get_width(), size / pb.get_height())
+    w = max(1, int(pb.get_width() * scale))
+    h = max(1, int(pb.get_height() * scale))
+    scaled = pb.scale_simple(w, h, GdkPixbuf.InterpType.BILINEAR)
+    canvas = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, size, size)
+    canvas.fill(0)
+    scaled.composite(
+        canvas, (size - w) // 2, (size - h) // 2, w, h,
+        (size - w) // 2, (size - h) // 2, 1.0, 1.0,
+        GdkPixbuf.InterpType.BILINEAR, 255,
+    )
+    return canvas
+
+
+def build_client_icon(wid=None, size=ICON_SIZE):
+    """Roblox logo with the Helix logo as a corner watermark."""
+    if GdkPixbuf is None:
+        return None
+    base = roblox_logo()
+    if base is None and wid is not None:
+        base = window_icon(wid)
+    if base is None:
+        base = sober_logo()
+    if base is None:
+        return None
+    base = _square(base, size)
+    wm_size = max(24, int(size * 0.40))
+    watermark = None
+    for path in HELIX_ICON_CANDIDATES:
+        watermark = _load_icon_file(path, wm_size)
+        if watermark is not None:
+            break
+    if watermark is None:
+        return base
+    margin = max(2, int(size * 0.04))
+    x = size - watermark.get_width() - margin
+    y = size - watermark.get_height() - margin
+    out = base.copy()
+    watermark.composite(
+        out, x, y, watermark.get_width(), watermark.get_height(), x, y,
+        1.0, 1.0, GdkPixbuf.InterpType.BILINEAR, 235,
+    )
+    return out
+
+
+def install_client_icon():
+    """Point the client's desktop entry at the composite icon.
+
+    The grouped window list draws the application icon from the .desktop
+    file, so _NET_WM_ICON alone is not enough on the default Cinnamon panel.
+    """
+    pb = build_client_icon(None, 256)
+    if pb is None:
+        return False
+    changed = False
+    try:
+        os.makedirs(CLIENT_ICON_DIR, exist_ok=True)
+        old = _load_icon_file(CLIENT_ICON_PATH, 256)
+        if old is None or old.get_pixels() != pb.get_pixels():
+            pb.savev(CLIENT_ICON_PATH, "png", [], [])
+            changed = True
+    except Exception:  # noqa: BLE001
+        return False
+
+    try:
+        with open(CLIENT_DESKTOP, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        # No override entry to update; the window icon name still helps
+        # panels that do not group by application.
+        return changed
+
+    lines = []
+    found = False
+    for line in text.splitlines():
+        if line.startswith("Icon="):
+            line = "Icon=" + CLIENT_ICON_NAME
+            found = True
+        lines.append(line)
+    if not found:
+        return changed
+    updated = "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+    if updated != text:
+        try:
+            tmp = CLIENT_DESKTOP + ".helix.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(updated)
+            os.replace(tmp, CLIENT_DESKTOP)
+            changed = True
+        except OSError:
+            return changed
+    if changed:
+        subprocess.run(
+            ["gtk-update-icon-cache", "-f", "-t",
+             os.path.dirname(os.path.dirname(CLIENT_ICON_DIR))],
+            check=False, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    return True
+
+
+_icon_applied = {}
+
+
+def apply_icon(wid, retry=False):
+    """Set the icon once per window; failures never break title watching."""
+    if GdkPixbuf is None:
+        return False
+    now = time.time()
+    last = _icon_applied.get(wid)
+    if last is not None and (not retry or now - last < ICON_RETRY):
+        return False
+    try:
+        pb = build_client_icon(wid)
+        if pb is None:
+            return False
+        if os.path.exists(CLIENT_ICON_PATH):
+            set_window_icon_name(wid, CLIENT_ICON_PATH)
+        if not set_window_icon(wid, pb):
+            return False
+        _icon_applied[wid] = now
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def main():
+    lock_fd = acquire_lock()
+    if lock_fd is None:
+        # Another watcher is already running; nothing to do.
+        return 0
+
+    # --daemon keeps the watcher alive between client sessions (autostart).
+    daemon = "--daemon" in sys.argv[1:]
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    startup_timeout = int(args[0]) if args else 60
+    # Do this before the client window appears: the window list creates its
+    # app icon from the desktop entry when the window maps.
+    install_client_icon()
+    start = time.time()
+    seen = False
+    app_gone_since = None
+
+    try:
+        while True:
+            windows = client_windows()
+            if windows:
+                seen = True
+                app_gone_since = None
+                for wid, title in windows:
+                    if title != TARGET_TITLE:
+                        rename(wid)
+                        # The client may have reset its icon along with the
+                        # title, so allow one retry (throttled).
+                        apply_icon(wid, retry=True)
+                    else:
+                        apply_icon(wid)
+            else:
+                if app_running_cached():
+                    app_gone_since = None
+                elif app_gone_since is None:
+                    app_gone_since = time.time()
+                if daemon:
+                    # Always-on mode: wait quietly for the next client
+                    # instead of ending the session.
+                    app_gone_since = None
+                    time.sleep(DAEMON_IDLE)
+                    continue
+                if (
+                    app_gone_since is not None
+                    and time.time() - app_gone_since > APP_GONE_EXIT
+                ):
+                    # The flatpak has been gone long enough: the session is
+                    # over (a normal close or a deliberate Stop).
+                    break
+                if (
+                    not seen
+                    and app_gone_since is None
+                    and time.time() - start > startup_timeout
+                ):
+                    # App says it is alive but never opened a window. Keep
+                    # waiting: on this PC the first window can take minutes.
+                    pass
+            time.sleep(POLL_SECONDS)
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

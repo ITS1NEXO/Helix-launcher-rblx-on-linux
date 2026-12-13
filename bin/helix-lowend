@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Helix contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+# =============================================================================
+# sober-lowend — Roblox (Sober) launcher tuned for very old / low-end PCs
+# Target: Intel HD Graphics 2000 + Celeron, no hardware Vulkan, ~4 GB RAM
+# =============================================================================
+# What it does on top of stock Sober:
+#   * Sober config is set to use_opengl (hardware GLES 3.0 instead of CPU
+#     llvmpipe Vulkan) and graphics_optimization_mode=performance
+#   * Mesa threaded GL + disabled vsync reduce CPU/driver overhead
+#   * Warns when free RAM is very low (Roblox needs ~2 GB free)
+#
+# This does NOT modify the Roblox client or bypass anything. It only tunes
+# Sober's own supported settings + environment. Revert with: sober-lowend --reset
+# =============================================================================
+set -euo pipefail
+
+CFG_DIR="$HOME/.var/app/org.vinegarhq.Sober/config/sober"
+CFG="$CFG_DIR/config.json"
+# The client's exit status is written here so the watchdog can tell a clean
+# window close (0) from a real crash (non-zero / signal).
+EXIT_FILE="${HELIX_EXIT_FILE:-/tmp/helix.client-exit}"
+
+# --- optional reset of the performance tweaks ---------------------------------
+if [[ "${1:-}" == "--reset" ]]; then
+  if [[ -f "$CFG" ]]; then
+    cp "$CFG" "$CFG.reset.$(date +%Y%m%d-%H%M%S)"
+    python3 - "$CFG" <<'PY'
+import json, sys
+p = sys.argv[1]
+data = json.loads("".join(l for l in open(p) if not l.lstrip().startswith("//")))
+for k in ("DFFlagTextureQualityOverrideEnabled","DFIntTextureQualityOverride",
+          "DFIntCSGLevelOfDetailSwitchingDistance","DFIntCSGLevelOfDetailSwitchingDistanceL12",
+          "DFIntCSGLevelOfDetailSwitchingDistanceL23","DFIntCSGLevelOfDetailSwitchingDistanceL34",
+          "FIntFRMMaxGrassDistance","FIntGrassMovementReducedMotionFactor",
+          "FIntDebugForceMSAASamples","DFIntDebugFRMQualityLevelOverride",
+          "DFFlagDebugPauseVoxelizer","FFlagDebugSkyGray",
+          "FFlagDebugGraphicsPreferOpenGL",
+          "FFlagDebugGraphicsPreferVulkan",
+          "DFIntTaskSchedulerTargetFps","FFlagDisablePostFx",
+          "FIntRenderShadowIntensity","DFIntTextureCompositorActiveJobs",
+          "FFlagDebugGraphicsDisableDirect3D11"):
+    data.get("fflags", {}).pop(k, None)
+data["use_opengl"] = False
+data["graphics_optimization_mode"] = "balanced"
+open(p, "w").write(json.dumps(data, indent=4) + "\n")
+PY
+    echo "Reverted Sober performance tweaks. Backed up to $CFG.reset.*"
+  fi
+  exit 0
+fi
+
+# --- RAM sanity check ---------------------------------------------------------
+# A fresh launch clears the previous session's exit status.
+rm -f "$EXIT_FILE" 2>/dev/null || true
+
+avail_mb=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 9999)
+if (( avail_mb < 1200 )); then
+  echo "WARNING: only ${avail_mb} MB RAM free. Roblox may crash."
+  echo "         Close other apps, or enable zram/swap for headroom." >&2
+fi
+
+# --- optimization toggles -----------------------------------------------------
+# Every switch lives in Helix's settings. Environment variables can override:
+#   HELIX_VSYNC=0|1 HELIX_GLTHREAD=0|1 HELIX_SHADER_CACHE=0|1 HELIX_ARENA_CAP=0|1
+SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/helix/settings.json"
+OPT_VSYNC="${HELIX_VSYNC:-0}"
+OPT_GLTHREAD="${HELIX_GLTHREAD:-1}"
+OPT_SHADER_CACHE="${HELIX_SHADER_CACHE:-1}"
+OPT_ARENA_CAP="${HELIX_ARENA_CAP:-1}"
+
+if [[ -f "$SETTINGS" ]]; then
+  opt_vals=$(python3 - "$SETTINGS" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    def flag(name, default):
+        return 1 if int(d.get(name, default)) else 0
+    print(flag("vsync", 0), flag("threaded_gl", 1),
+          flag("shader_cache", 1), flag("arena_cap", 1))
+except Exception:
+    pass
+PY
+  )
+  if [[ -n "$opt_vals" ]]; then
+    read -r OPT_VSYNC OPT_GLTHREAD OPT_SHADER_CACHE OPT_ARENA_CAP <<< "$opt_vals"
+  fi
+fi
+
+ENV_ARGS=(
+  # Skip a GStreamer plugin-registry rebuild on every start (audio/video init).
+  --env=GST_REGISTRY_UPDATE=no
+  --env=GST_REGISTRY_FORK=no
+  # Fewer audio wakeups = less CPU stolen from the 2-core Celeron.
+  --env=PULSE_LATENCY_MSEC=100
+)
+
+# VSync off lets the renderer run free for the highest FPS. On a very old GPU
+# it can also make the whole desktop lag, so it is a switch (off by default).
+if [[ "$OPT_VSYNC" == "1" ]]; then
+  ENV_ARGS+=(--env=vblank_mode=1)
+else
+  ENV_ARGS+=(--env=vblank_mode=0)
+fi
+
+# mesa_glthread: moves GL calls off the main thread (big win on old Intel).
+if [[ "$OPT_GLTHREAD" == "1" ]]; then
+  ENV_ARGS+=(
+    --env=mesa_glthread=true
+    --env=MESA_GLTHREAD=true
+    # Skip Mesa's per-call GL error checks: a small but free win.
+    --env=MESA_NO_ERROR=1
+  )
+else
+  ENV_ARGS+=(--env=mesa_glthread=false --env=MESA_GLTHREAD=false)
+fi
+
+# Cache compiled GL shaders between launches. Without this the client
+# recompiles them every start, which is most of the slow first-minute
+# stutter on an old Intel GPU.
+if [[ "$OPT_SHADER_CACHE" == "1" ]]; then
+  ENV_ARGS+=(
+    --env=MESA_SHADER_CACHE_MAX_SIZE=256M
+    --env=MESA_GLSL_CACHE_MAX_SIZE=256M
+    --env=MESA_SHADER_CACHE_DISABLE=false
+  )
+else
+  ENV_ARGS+=(--env=MESA_SHADER_CACHE_DISABLE=true)
+fi
+
+# MALLOC_ARENA_MAX=2: stops glibc from making one malloc arena per thread; the
+# Roblox runtime is heavily threaded and the default arenas inflate RSS.
+if [[ "$OPT_ARENA_CAP" == "1" ]]; then
+  ENV_ARGS+=(--env=MALLOC_ARENA_MAX=2)
+fi
+
+
+# Memory ceiling for the client, so it can't starve the desktop on a ~4 GB
+# machine. This is opt-in: the "Limit Roblox memory" switch in Helix settings
+# stores ram_limit=1. When it is off (the default) no cap is applied. Soft
+# (MemoryHigh) throttles reclaim; the hard cap is a last-resort guard.
+# Environment variables override the file:
+#   HELIX_MEM_HIGH=2000M HELIX_MEM_MAX=2500M   (or HELIX_NO_MEMLIMIT=1)
+MEM_HIGH="${HELIX_MEM_HIGH:-}"
+MEM_MAX="${HELIX_MEM_MAX:-}"
+
+if [[ -z "$MEM_HIGH" && -f "$SETTINGS" ]]; then
+  ram_vals=$(python3 - "$SETTINGS" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    if int(d.get("ram_limit", 0)):
+        print(int(d.get("ram_high_mb", 2000)), int(d.get("ram_max_mb", 2600)))
+    else:
+        print(0, 0)
+except Exception:
+    pass
+PY
+  )
+  if [[ -n "$ram_vals" ]]; then
+    read -r ram_high ram_max <<< "$ram_vals"
+    if [[ "$ram_high" == "0" ]]; then
+      MEM_HIGH="0"
+    else
+      MEM_HIGH="${ram_high}M"
+      MEM_MAX="${ram_max}M"
+    fi
+  fi
+fi
+
+MEM_HIGH="${MEM_HIGH:-0}"
+MEM_MAX="${MEM_MAX:-2600M}"
+
+record_exit() {
+  printf '%s\n' "$1" > "$EXIT_FILE" 2>/dev/null || true
+}
+
+apply_scope_limit() {
+  # Flatpak moves the app into its own systemd scope, so a limit put on the
+  # shell we launch from would be ignored. Watch for the new scope and apply
+  # the ceiling to that instead.
+  local -a before now
+  local new="" s b found fp_pid
+  mapfile -t before < <(
+    systemctl --user list-units --type=scope --no-legend \
+      'app-flatpak-org.vinegarhq.Sober-*.scope' 2>/dev/null | awk '{print $1}'
+  )
+
+  flatpak run "${ENV_ARGS[@]}" org.vinegarhq.Sober "$@" &
+  fp_pid=$!
+
+  for _ in $(seq 1 40); do
+    mapfile -t now < <(
+      systemctl --user list-units --type=scope --no-legend \
+        'app-flatpak-org.vinegarhq.Sober-*.scope' 2>/dev/null | awk '{print $1}'
+    )
+    for s in "${now[@]:-}"; do
+      [[ -z "$s" ]] && continue
+      found=0
+      for b in "${before[@]:-}"; do
+        [[ -n "$b" && "$s" == "$b" ]] && { found=1; break; }
+      done
+      (( found )) || { new="$s"; break; }
+    done
+    [[ -n "$new" ]] && break
+    kill -0 "$fp_pid" 2>/dev/null || break
+    sleep 0.5
+  done
+
+  if [[ -n "$new" ]]; then
+    systemctl --user set-property "$new" \
+      MemoryHigh="$MEM_HIGH" MemoryMax="$MEM_MAX" 2>/dev/null || true
+  fi
+
+  # Capture the client's real exit status: 0 means the window was closed
+  # normally, so the watchdog must not mistake it for a crash.
+  local rc=0
+  wait "$fp_pid" || rc=$?
+  record_exit "$rc"
+  return "$rc"
+}
+
+if [[ "${HELIX_NO_MEMLIMIT:-0}" != "1" && "$MEM_HIGH" != "0" ]] \
+   && command -v systemctl >/dev/null 2>&1; then
+  apply_scope_limit "$@"
+  exit $?
+fi
+
+# No memory limit requested: still record the exit status for the watchdog.
+rc=0
+flatpak run "${ENV_ARGS[@]}" org.vinegarhq.Sober "$@" || rc=$?
+record_exit "$rc"
+exit "$rc"

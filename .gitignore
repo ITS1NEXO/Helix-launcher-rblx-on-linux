@@ -1,0 +1,14 @@
+# Personal texture pack and installed content
+dark-textures/
+mods/
+*.dds
+
+# Build output
+*.deb
+!dist/helix_*.deb
+*.wasm
+
+# Logs and caches
+*.log
+__pycache__/
+*.py[cod]

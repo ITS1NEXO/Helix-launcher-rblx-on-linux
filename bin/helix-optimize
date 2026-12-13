@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Helix contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+# =============================================================================
+# sober-optimize — switch Sober's Roblox graphics/performance profile
+# Usage: sober-optimize performance|balanced|quality|reset
+# =============================================================================
+# Edits Sober's own supported config keys (no client patching, no anti-cheat
+# bypass): renderer, graphics_optimization_mode and allowlisted FastFlags.
+# =============================================================================
+set -euo pipefail
+
+CFG="${HOME}/.var/app/org.vinegarhq.Sober/config/sober/config.json"
+mode="${1:-performance}"
+
+case "${mode}" in
+  performance|balanced|quality|reset) ;;
+  *) echo "usage: sober-optimize performance|balanced|quality|reset" >&2; exit 2 ;;
+esac
+
+mkdir -p "$(dirname "${CFG}")"
+
+python3 - "${CFG}" "${mode}" <<'PY'
+import json, os, sys
+
+path, mode = sys.argv[1], sys.argv[2]
+
+# Sober's file starts with // comment lines; strip them before parsing.
+raw = ""
+if os.path.exists(path) and os.path.getsize(path) > 0:
+    raw = "".join(l for l in open(path, encoding="utf-8")
+                  if not l.lstrip().startswith("//"))
+try:
+    data = json.loads(raw) if raw.strip() else {}
+except Exception:
+    data = {}
+
+ff = data.get("fflags") if isinstance(data.get("fflags"), dict) else {}
+
+OUR_KEYS = [
+    "DFFlagTextureQualityOverrideEnabled", "DFIntTextureQualityOverride",
+    "DFIntCSGLevelOfDetailSwitchingDistance", "DFIntCSGLevelOfDetailSwitchingDistanceL12",
+    "DFIntCSGLevelOfDetailSwitchingDistanceL23", "DFIntCSGLevelOfDetailSwitchingDistanceL34",
+    "FIntFRMMaxGrassDistance", "FIntGrassMovementReducedMotionFactor",
+    "FIntDebugForceMSAASamples", "DFIntDebugFRMQualityLevelOverride",
+    "DFFlagDebugPauseVoxelizer", "FFlagDebugGraphicsPreferOpenGL",
+    "FFlagDebugGraphicsPreferVulkan",
+    # Added for lower RAM / less GPU work on the low-end profile.
+    "DFIntTaskSchedulerTargetFps", "FFlagDisablePostFx",
+    "FIntRenderShadowIntensity", "DFIntTextureCompositorActiveJobs",
+    "FFlagDebugGraphicsDisableDirect3D11",
+]
+for k in OUR_KEYS:
+    ff.pop(k, None)
+
+# This machine has no hardware Vulkan, so every profile uses hardware OpenGL
+# (GLES 3.0 on the Intel HD 2000) instead of CPU llvmpipe Vulkan.
+profiles = {
+    "performance": {
+        "use_opengl": True, "gmode": "performance",
+        "fflags": {
+            "DFFlagTextureQualityOverrideEnabled": True,
+            "DFIntTextureQualityOverride": 0,
+            "DFIntCSGLevelOfDetailSwitchingDistance": 60,
+            "DFIntCSGLevelOfDetailSwitchingDistanceL12": 40,
+            "DFIntCSGLevelOfDetailSwitchingDistanceL23": 60,
+            "DFIntCSGLevelOfDetailSwitchingDistanceL34": 90,
+            "FIntFRMMaxGrassDistance": 0,
+            "FIntGrassMovementReducedMotionFactor": True,
+            "FIntDebugForceMSAASamples": 1,
+            "DFIntDebugFRMQualityLevelOverride": 1,
+            "DFFlagDebugPauseVoxelizer": True,
+            "FFlagDebugSkyGray": True,
+            "FFlagDebugGraphicsPreferOpenGL": True,
+            "FFlagDebugGraphicsPreferVulkan": False,
+            # Lower RAM + less GPU work on very old hardware.
+            "DFIntTaskSchedulerTargetFps": 60,
+            "FFlagDisablePostFx": True,
+            "FIntRenderShadowIntensity": 0,
+            "DFIntTextureCompositorActiveJobs": 1,
+            "FFlagDebugGraphicsDisableDirect3D11": True,
+        },
+    },
+    "balanced": {
+        "use_opengl": True, "gmode": "balanced",
+        "fflags": {
+            "DFFlagTextureQualityOverrideEnabled": True,
+            "DFIntTextureQualityOverride": 2,
+            "DFIntCSGLevelOfDetailSwitchingDistance": 300,
+            "DFIntCSGLevelOfDetailSwitchingDistanceL12": 150,
+            "DFIntCSGLevelOfDetailSwitchingDistanceL23": 250,
+            "DFIntCSGLevelOfDetailSwitchingDistanceL34": 400,
+            "FIntFRMMaxGrassDistance": 150,
+            "FIntGrassMovementReducedMotionFactor": True,
+            "FIntDebugForceMSAASamples": 2,
+            "FFlagDebugGraphicsPreferOpenGL": True,
+            "FFlagDebugGraphicsPreferVulkan": False,
+        },
+    },
+    "quality": {
+        "use_opengl": True, "gmode": "quality",
+        "fflags": {
+            "DFFlagTextureQualityOverrideEnabled": True,
+            "DFIntTextureQualityOverride": 2,
+            "DFIntCSGLevelOfDetailSwitchingDistance": 800,
+            "DFIntCSGLevelOfDetailSwitchingDistanceL34": 800,
+            "FIntDebugForceMSAASamples": 2,
+            "FFlagDebugGraphicsPreferOpenGL": True,
+            "FFlagDebugGraphicsPreferVulkan": False,
+        },
+    },
+    "reset": {
+        "use_opengl": False, "gmode": "balanced",
+        "fflags": {},
+    },
+}
+
+p = profiles[mode]
+data["use_opengl"] = p["use_opengl"]
+data["enable_hidpi"] = False
+data["graphics_optimization_mode"] = p["gmode"]
+ff.update(p["fflags"])
+data["fflags"] = ff
+
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=4)
+    f.write("\n")
+os.replace(tmp, path)
+
+print(data["graphics_optimization_mode"])
+PY
+
+echo "Applied profile: ${mode}${mode:+ }"

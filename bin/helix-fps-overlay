@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Helix contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+# =============================================================================
+# helix-fps-overlay - small click-through FPS badge for the Roblox client
+# -----------------------------------------------------------------------------
+# Counts XDamage notifications on the client window (a good frame proxy) and
+# shows a smoothed FPS value in a tiny always-on-top window. It never takes
+# focus and passes clicks through to the game.
+# =============================================================================
+import argparse
+import ctypes
+import signal
+import subprocess
+import threading
+import time
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+WIDTH = 110
+HEIGHT = 32
+MARGIN = 8
+POLL = 0.002
+
+_x11 = None
+_xdamage = None
+
+
+def _xlibs():
+    global _x11, _xdamage
+    if _x11 is not None:
+        return _x11, _xdamage
+    x11 = ctypes.CDLL("libX11.so.6")
+    xd = ctypes.CDLL("libXdamage.so.1")
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x11.XPending.restype = ctypes.c_int
+    x11.XPending.argtypes = [ctypes.c_void_p]
+    xd.XDamageQueryExtension.restype = ctypes.c_int
+    xd.XDamageQueryExtension.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    xd.XDamageCreate.restype = ctypes.c_ulong
+    xd.XDamageCreate.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
+    xd.XDamageSubtract.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong
+    ]
+    xd.XDamageDestroy.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    _x11, _xdamage = x11, xd
+    return _x11, _xdamage
+
+
+class XEvent(ctypes.Union):
+    _fields_ = [("type", ctypes.c_int), ("pad", ctypes.c_long * 24)]
+
+
+class DamageMeter(threading.Thread):
+    """Counts XDamage notifications on the client window as a frame proxy."""
+
+    def __init__(self, wid):
+        super().__init__(daemon=True)
+        self.wid = wid
+        self._halt = False
+        self._fps = 0.0
+        self._lock = threading.Lock()
+
+    def fps(self):
+        with self._lock:
+            return self._fps
+
+    def stop(self):
+        self._halt = True
+
+    def run(self):
+        try:
+            x11, xd = _xlibs()
+            dpy = x11.XOpenDisplay(None)
+            if not dpy:
+                return
+            x11.XNextEvent.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(XEvent)
+            ]
+            ev_base = ctypes.c_int()
+            err_base = ctypes.c_int()
+            if not xd.XDamageQueryExtension(
+                dpy, ctypes.byref(ev_base), ctypes.byref(err_base)
+            ):
+                x11.XCloseDisplay(dpy)
+                return
+            dmg = xd.XDamageCreate(dpy, self.wid, 3)  # NonEmpty
+            x11.XFlush(dpy)
+            last = time.time()
+            count = 0
+            while not self._halt:
+                while x11.XPending(dpy):
+                    ev = XEvent()
+                    x11.XNextEvent(dpy, ctypes.byref(ev))
+                    if ev.type == ev_base.value:
+                        count += 1
+                        xd.XDamageSubtract(dpy, dmg, 0, 0)
+                now = time.time()
+                if now - last >= 0.5:
+                    inst = count / (now - last)
+                    with self._lock:
+                        self._fps = (
+                            inst if self._fps == 0
+                            else self._fps * 0.6 + inst * 0.4
+                        )
+                    count = 0
+                    last = now
+                time.sleep(POLL)
+            xd.XDamageDestroy(dpy, dmg)
+            x11.XCloseDisplay(dpy)
+        except Exception:  # noqa: BLE001
+            return
+
+
+CSS = b"""
+window.helix-fps {
+    background-color: rgba(10, 12, 16, 0.82);
+    border: 1px solid rgba(0, 229, 255, 0.35);
+    border-radius: 8px;
+}
+label.helix-fps {
+    color: #00E5FF;
+    font-weight: bold;
+    font-size: 11px;
+}
+"""
+
+
+class Overlay:
+    def __init__(self, wid):
+        self.wid = wid
+        self.meter = DamageMeter(wid)
+
+        win = Gtk.Window()
+        win.set_title("Helix FPS")
+        win.set_decorated(False)
+        win.set_resizable(False)
+        win.set_skip_taskbar_hint(True)
+        win.set_skip_pager_hint(True)
+        win.set_keep_above(True)
+        win.set_accept_focus(False)
+        win.set_focus_on_map(False)
+        win.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+        win.get_style_context().add_class("helix-fps")
+        win.set_default_size(WIDTH, HEIGHT)
+        try:
+            screen = win.get_screen()
+            visual = screen.get_rgba_visual()
+            if visual is not None:
+                win.set_visual(visual)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            wa = Gdk.Screen.get_default().get_monitor_workarea(0)
+            win.move(
+                wa.x + wa.width - WIDTH - MARGIN,
+                wa.y + MARGIN,
+            )
+        except Exception:  # noqa: BLE001
+            win.move(8, 8)
+
+        label = Gtk.Label(label="-- FPS")
+        label.get_style_context().add_class("helix-fps")
+        win.add(label)
+        self.win = win
+        self.label = label
+
+        win.connect("map-event", self._click_through)
+        win.connect("destroy", lambda *_: Gtk.main_quit())
+        win.show_all()
+
+        self.meter.start()
+        GLib.timeout_add(500, self._tick)
+        GLib.timeout_add(2000, self._alive)
+
+    def _tick(self):
+        fps = self.meter.fps()
+        self.label.set_markup(f"<b>{fps:.0f}</b> FPS")
+        return True
+
+    def _alive(self):
+        res = subprocess.run(
+            ["xwininfo", "-id", hex(self.wid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode != 0:
+            Gtk.main_quit()
+            return False
+        return True
+
+    def _click_through(self, win, _event):
+        try:
+            gdkwin = win.get_window()
+            if gdkwin is None:
+                return False
+            xid = gdkwin.get_xid()
+            x11 = ctypes.CDLL("libX11.so.6")
+            xext = ctypes.CDLL("libXext.so.6")
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x11.XFlush.argtypes = [ctypes.c_void_p]
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            xext.XShapeCombineRectangles.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int,
+            ]
+            dpy = x11.XOpenDisplay(None)
+            if dpy:
+                # ShapeInput (2), ShapeSet (0), no rectangles = pass clicks.
+                xext.XShapeCombineRectangles(
+                    dpy, xid, 2, 0, 0, None, 0, 0, 0
+                )
+                x11.XFlush(dpy)
+                x11.XCloseDisplay(dpy)
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--window", required=True, help="client window id")
+    args = parser.parse_args()
+    try:
+        wid = int(args.window, 16)
+    except ValueError:
+        wid = int(args.window)
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(),
+        provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+    )
+    overlay = Overlay(wid)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: Gtk.main_quit())
+    Gtk.main()
+    overlay.meter.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Helix
+GenericName=Roblox Client
+Comment=Lightweight Roblox launcher for low-end Linux devices, with performance profiles, memory controls and automatic freeze recovery
+Exec=helix-launcher
+Icon=helix-launcher
+Terminal=false
+Categories=Game;
+Keywords=helix;roblox;sober;game;launcher;optimize;
+StartupWMClass=helix-launcher
