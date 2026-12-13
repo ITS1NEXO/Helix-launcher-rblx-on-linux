@@ -20,6 +20,8 @@
 
 **Helix** is a Linux launcher project for Roblox, designed with low-end hardware in mind. Its interface brings launch controls and performance options together in one place.
 
+**Current target distributions:** Ubuntu, Debian, and Linux Mint. Support for other Linux distributions is coming soon.
+
 The goal is to make configuring a Roblox-on-Linux setup clearer and more approachable, especially on systems with limited resources.
 
 ## Features
@@ -48,7 +50,9 @@ Installation instructions will be published with the first verified release. Ple
 
 ## Compatibility
 
-Helix targets Linux desktop systems. Actual Roblox compatibility and performance depend on the Linux distribution, graphics drivers, hardware, and the compatibility runtime.
+Helix currently targets **Ubuntu, Debian, and Linux Mint**. Support for other Linux distributions is coming soon.
+
+Actual Roblox compatibility and performance depend on the distribution version, graphics drivers, hardware, and the compatibility runtime.
 
 ## Relationship to Sober
 
