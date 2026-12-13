@@ -6,6 +6,8 @@ mods/
 # Build output
 *.deb
 !dist/helix_*.deb
+*.AppImage
+!dist/Helix-*.AppImage
 *.wasm
 
 # Logs and caches

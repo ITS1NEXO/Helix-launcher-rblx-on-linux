@@ -15,8 +15,10 @@ mind. It runs the official Roblox client through
 [Sober](https://sober.vinegarhq.org/) and brings launch controls and
 performance options together in one place.
 
-**Current target distributions:** Ubuntu, Debian, and Linux Mint. Support for
-other Linux distributions is coming soon.
+**Supported distributions:** any modern Linux distribution via the
+**AppImage**, and Ubuntu, Debian and Linux Mint via the **`.deb`** package.
+Other distributions can also run the `.deb` through `dpkg` conversion tools or
+install straight from source.
 
 The goal is to make configuring a Roblox-on-Linux setup clearer and more
 approachable, especially on systems with limited resources.
@@ -56,6 +58,30 @@ Screenshots of the current application will be added here.
 
 ## Installation
 
+### AppImage (any distribution, no root needed)
+
+Download `Helix-1.2.2-x86_64.AppImage` from
+[Releases](../../releases), then:
+
+```sh
+chmod +x Helix-1.2.2-x86_64.AppImage
+./Helix-1.2.2-x86_64.AppImage
+```
+
+The first run adds **Helix** (with its icon) to your application menu, pointing
+at that AppImage. Move the AppImage and run it once more to refresh the
+shortcut. Set `HELIX_NO_SHORTCUT=1` to skip the menu entry.
+
+If your distribution does not ship FUSE 2 (`libfuse2` on Ubuntu 22.04+/Mint,
+`fuse2` on Arch), run it with:
+
+```sh
+./Helix-1.2.2-x86_64.AppImage --appimage-extract-and-run
+```
+
+The AppImage uses your system Python 3 + GTK3, Flatpak and `wmctrl`; it does
+not bundle them.
+
 ### Debian package (Ubuntu, Debian, Linux Mint)
 
 Download the latest `.deb` from [Releases](../../releases), or build it
@@ -80,19 +106,22 @@ Run it without installing:
 ./bin/helix-launcher
 ```
 
-### Building the package
+### Building the packages
 
 ```sh
-./packaging/build-deb.sh          # writes dist/helix_<version>_all.deb
+./packaging/build-deb.sh          # dist/helix_<version>_all.deb
+./packaging/build-appimage.sh     # dist/Helix-<version>-x86_64.AppImage
 ```
 
 ## Compatibility
 
-Helix currently targets **Ubuntu, Debian, and Linux Mint**. Support for other
-Linux distributions is coming soon.
+Helix runs on **any modern Linux distribution** through the AppImage, and
+ships a native `.deb` for **Ubuntu, Debian and Linux Mint**.
 
 Actual Roblox compatibility and performance depend on the distribution
-version, graphics drivers, hardware, and the compatibility runtime.
+version, graphics drivers, hardware, and the compatibility runtime. Sober
+itself needs a working Flatpak setup and OpenGL 3.0+ (or a suitable software
+renderer).
 
 ## Relationship to Sober
 
